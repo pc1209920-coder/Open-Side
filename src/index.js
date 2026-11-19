@@ -200,7 +200,12 @@ class ComputeSea extends EventEmitter {
         typeof sandboxProto.executeIsolatedShardAsync === 'function'
       ),
       p2p: Boolean(P2PNodeClass),
-      ledger: Boolean(LedgerClass)
+      ledger: Boolean(LedgerClass),
+      wasm: typeof WasmEngine === 'function' || Boolean(tryRequireOptional('./wasm', 'WasmEngine')),
+      dht: typeof KademliaDHT === 'function' || Boolean(tryRequireOptional('./dht', 'KademliaDHT')),
+      nat: typeof StunClient === 'function' || Boolean(tryRequireOptional('./transport/nat', 'StunClient')),
+      websocket: typeof WebSocketServer === 'function' || Boolean(tryRequireOptional('./transport/websocket', 'WebSocketServer')),
+      gateway: typeof OpenSideGateway === 'function' || Boolean(tryRequireOptional('./gateway', 'OpenSideGateway'))
     };
   }
 

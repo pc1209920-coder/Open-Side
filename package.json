@@ -3,9 +3,22 @@
   "version": "0.9.1-beta",
   "description": "Hardware-agnostic, zero-dependency decentralized P2P standby compute grid (Single Compute Sea protocol) pooling idle hardware for distributed task execution.",
   "main": "src/index.js",
+  "types": "types/index.d.ts",
+  "bin": {
+    "open-side": "bin/open-side.js"
+  },
   "type": "commonjs",
+  "exports": {
+    ".": {
+      "types": "./types/index.d.ts",
+      "default": "./src/index.js"
+    },
+    "./package.json": "./package.json"
+  },
   "files": [
     "src",
+    "bin",
+    "types",
     "README.md",
     "LICENSE",
     "SECURITY.md",
@@ -13,12 +26,14 @@
   ],
   "scripts": {
     "start": "node src/index.js",
+    "cli": "node bin/open-side.js",
     "daemon": "node src/daemon.js",
     "gateway": "node -e \"const { OpenSideGateway } = require('./src/index'); new OpenSideGateway().start();\"",
-    "check": "node -e \"const { execFileSync } = require('child_process'), fs = require('fs'), path = require('path'); function check(dir) { for (const f of fs.readdirSync(dir, { withFileTypes: true })) { const p = path.join(dir, f.name); if (f.isDirectory()) check(p); else if (f.name.endsWith('.js')) execFileSync(process.execPath, ['--check', p]); } } check('src'); console.log('Syntax check passed across all src modules.');\"",
+    "check": "node -e \"const { execFileSync } = require('child_process'), fs = require('fs'), path = require('path'); function check(dir) { for (const f of fs.readdirSync(dir, { withFileTypes: true })) { const p = path.join(dir, f.name); if (f.isDirectory()) check(p); else if (f.name.endsWith('.js')) execFileSync(process.execPath, ['--check', p]); } } check('src'); check('bin'); console.log('Syntax check passed across all src and bin modules.');\"",
     "verify:deps": "node -e \"const pkg = require('./package.json'); if (Object.keys(pkg.dependencies || {}).length || Object.keys(pkg.devDependencies || {}).length) process.exit(1); console.log('Zero dependencies verified.');\"",
     "test": "node --test",
-    "test:ci": "node --test --test-concurrency=1"
+    "test:ci": "node --test --test-concurrency=1",
+    "test:types": "node -e \"const fs = require('fs'); if (!fs.existsSync('types/index.d.ts')) process.exit(1); console.log('TypeScript declarations verified.');\""
   },
   "repository": {
     "type": "git",

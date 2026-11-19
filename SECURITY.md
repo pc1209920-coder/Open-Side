@@ -70,7 +70,14 @@ Open-Side (**Single Compute Sea**) enforces fail-closed security boundaries acro
 - `package.json` enforces zero runtime `dependencies` and zero `devDependencies`, completely eliminating third-party npm supply-chain exposure.
 
 ## Reporting a Vulnerability
-Please report any sandbox escape vectors, cryptographic flaws, anti-replay bypasses, wire framing bugs, or ledger double-spend issues via the GitHub **Security** tab (Security Advisories). Include:
-- Affected module (`src/crypto.js`, `src/router.js`, `src/sandbox.js`, `src/node.js`, `src/ledger.js`, `src/gateway.js`, `src/checkpoint.js`, `src/dht.js`, `src/wasm.js`, `src/daemon.js`, `src/transport/websocket.js`, `src/transport/nat.js`, or `src/index.js`)
+Please report any sandbox escape vectors, cryptographic flaws, anti-replay bypasses, wire framing bugs, or ledger double-spend issues via GitHub Private Vulnerability Reporting (Security Advisories) or email security reports directly to `pc1209920@gmail.com`.
+
+### Submission Checklist
+- Affected module (`src/crypto.js`, `src/router.js`, `src/sandbox.js`, `src/node.js`, `src/ledger.js`, `src/gateway.js`, `src/checkpoint.js`, `src/dht.js`, `src/wasm.js`, `src/daemon.js`, `src/transport/websocket.js`, `src/transport/nat.js`, `bin/open-side.js`, or `src/index.js`)
 - Minimal reproducible proof-of-concept and Node.js version
 - Expected fail-closed behavior vs. observed behavior
+
+### Disclosure & Response SLA
+- **Initial Response**: Within 48 hours of initial report.
+- **Triage & Reproducibility Assessment**: Within 5 business days.
+- **Coordinated Advisory & Patch Release**: Within 30 days, published via GitHub Security Advisory and tagged release.
