@@ -58,6 +58,26 @@ const NAT_TYPE = {
   UNKNOWN: 'UNKNOWN'
 };
 
+// Privacy Modes
+const PRIVACY_MODES = {
+  STRICT: 'strict',
+  BALANCED: 'balanced',
+  LOCAL: 'local'
+};
+
+function normalizeIpForCompare(ip) {
+  if (typeof ip !== 'string') return '';
+  const noZone = ip.split('%')[0].trim();
+  if (net.isIPv6(noZone)) {
+    try {
+      return expandIpv6(noZone).join(':').toLowerCase();
+    } catch {
+      return noZone.toLowerCase();
+    }
+  }
+  return noZone;
+}
+
 /**
  * Encodes a STUN message.
  * Header format (20 bytes):
@@ -248,9 +268,17 @@ function encodeChangeRequestAttr(changeIp, changePort) {
  * @returns {string[]}
  */
 function expandIpv6(ip) {
-  let [left, right] = ip.split('::');
+  if (typeof ip !== 'string' || !ip) {
+    throw new TypeError('IPv6 address must be a non-empty string');
+  }
+  const cleanIp = ip.split('%')[0].trim();
+  const doubleColons = cleanIp.split('::');
+  if (doubleColons.length > 2) {
+    throw new Error(`Invalid IPv6 address (multiple ::): ${ip}`);
+  }
+  const [left, right] = doubleColons;
   let leftParts = left ? left.split(':') : [];
-  let rightParts = right !== undefined ? (right ? right.split(':') : []) : null;
+  let rightParts = doubleColons.length === 2 ? (right ? right.split(':') : []) : null;
 
   // Helper to expand dotted-quad IPv4 in IPv6 (e.g. ::ffff:192.0.2.1)
   const expandDottedQuad = (parts) => {
@@ -270,12 +298,20 @@ function expandIpv6(ip) {
   leftParts = expandDottedQuad(leftParts);
   if (rightParts !== null) {
     rightParts = expandDottedQuad(rightParts);
+    const missing = 8 - (leftParts.length + rightParts.length);
+    if (missing < 0) {
+      throw new Error(`Invalid IPv6 address (too many groups): ${ip}`);
+    }
+    const zeros = new Array(missing).fill('0');
+    leftParts = leftParts.concat(zeros).concat(rightParts);
+  } else if (leftParts.length !== 8) {
+    throw new Error(`Invalid IPv6 address (expected 8 groups): ${ip}`);
   }
 
-  if (rightParts !== null) {
-    const missing = 8 - (leftParts.length + rightParts.length);
-    const zeros = new Array(Math.max(0, missing)).fill('0');
-    leftParts = leftParts.concat(zeros).concat(rightParts);
+  for (const part of leftParts) {
+    if (!/^[0-9a-fA-F]{1,4}$/.test(part)) {
+      throw new Error(`Invalid IPv6 hextet '${part}' in ${ip}`);
+    }
   }
 
   return leftParts.map((p) => p.padStart(4, '0'));
@@ -327,13 +363,16 @@ function parseStunMessage(buffer) {
   let offset = 20;
   const end = 20 + messageLength;
 
-  while (offset + 4 <= end) {
+  while (offset < end) {
+    if (offset + 4 > end) {
+      throw new Error(`STUN attribute header truncated at offset ${offset} (end ${end})`);
+    }
     const attrType = buffer.readUInt16BE(offset);
     const attrLen = buffer.readUInt16BE(offset + 2);
     offset += 4;
 
     if (offset + attrLen > end) {
-      break;
+      throw new Error(`STUN attribute 0x${attrType.toString(16)} truncated: advertised ${attrLen} bytes, only ${end - offset} remaining`);
     }
 
     const attrValue = buffer.subarray(offset, offset + attrLen);
@@ -530,12 +569,14 @@ function bindSocketAsync(socket, port = 0, address) {
  * @returns {boolean}
  */
 function isLocalInterfaceAddress(ip) {
-  if (ip === '127.0.0.1' || ip === '::1') return true;
+  const normTarget = normalizeIpForCompare(ip);
+  if (!normTarget) return false;
+  if (normTarget === '127.0.0.1' || normTarget === '0000:0000:0000:0000:0000:0000:0000:0001') return true;
   try {
     const interfaces = os.networkInterfaces();
     for (const name of Object.keys(interfaces)) {
       for (const iface of interfaces[name]) {
-        if (iface && iface.address === ip) return true;
+        if (iface && normalizeIpForCompare(iface.address) === normTarget) return true;
       }
     }
   } catch (_) {}

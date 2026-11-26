@@ -2,11 +2,116 @@
 
 const crypto = require('node:crypto');
 const EventEmitter = require('node:events');
+const net = require('node:net');
 
 const DEFAULT_K = 20; // Maximum contacts per bucket
 const DEFAULT_ALPHA = 3; // Concurrency parameter for lookups
 const ID_BITS = 160; // 160-bit key space (standard Kademlia / SHA-1 length, or 20 bytes)
 const ID_BYTES = ID_BITS / 8; // 20 bytes
+const DEFAULT_MAX_STORE_ENTRIES = 10000;
+const DEFAULT_MAX_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const DEFAULT_MAX_VALUE_BYTES = 64 * 1024;
+const DEFAULT_MAX_LOOKUP_ITERATIONS = 32;
+const DEFAULT_MAX_LOOKUP_CANDIDATES = 200;
+
+function isLoopbackOrLinkLocalAddress(addr) {
+  if (typeof addr !== 'string' || !addr) return false;
+  const lower = addr.toLowerCase();
+  if (lower === 'localhost') return true;
+  if (net.isIPv4(lower)) {
+    const firstOctet = parseInt(lower.split('.')[0], 10);
+    if (firstOctet === 127) return true;
+    if (lower.startsWith('169.254.')) return true;
+    return false;
+  }
+  if (net.isIPv6(lower)) {
+    if (lower === '::1' || lower === '0:0:0:0:0:0:0:1') return true;
+    if (lower.startsWith('::ffff:')) {
+      return isLoopbackOrLinkLocalAddress(lower.slice(7));
+    }
+    if (lower.startsWith('fe80:')) return true;
+  }
+  return false;
+}
+
+function isInvalidOrUnspecifiedAddress(addr) {
+  if (typeof addr !== 'string' || !addr.trim()) return true;
+  const trimmed = addr.trim();
+  if (trimmed === '0.0.0.0' || trimmed === '::') return true;
+  if (net.isIPv4(trimmed)) {
+    const firstOctet = parseInt(trimmed.split('.')[0], 10);
+    // Reject multicast 224.0.0.0/4 and 0.0.0.0/8
+    if (firstOctet === 0 || (firstOctet >= 224 && firstOctet <= 239)) return true;
+    return false;
+  }
+  if (net.isIPv6(trimmed)) {
+    if (trimmed.toLowerCase().startsWith('ff')) return true;
+    return false;
+  }
+  // Safe hostname check
+  return !/^[a-zA-Z0-9.-]{1,253}$/.test(trimmed);
+}
+
+function validateContactEndpoint(contact, options = {}) {
+  const allowLoopback = options.allowLoopback !== undefined ? Boolean(options.allowLoopback) : true;
+  if (!contact || typeof contact !== 'object') {
+    return { valid: false, reason: 'Contact must be an object' };
+  }
+  if (contact.address !== undefined) {
+    if (typeof contact.address !== 'string' || isInvalidOrUnspecifiedAddress(contact.address)) {
+      return { valid: false, reason: `Invalid contact address: ${String(contact.address)}` };
+    }
+    if (!allowLoopback && isLoopbackOrLinkLocalAddress(contact.address)) {
+      return { valid: false, reason: `Loopback/link-local contact address rejected: ${contact.address}` };
+    }
+  }
+  if (contact.port !== undefined) {
+    if (typeof contact.port !== 'number' || !Number.isSafeInteger(contact.port) || contact.port < 1 || contact.port > 65535) {
+      return { valid: false, reason: `Invalid contact port: ${String(contact.port)}` };
+    }
+  }
+  return { valid: true };
+}
+
+function canonicalContactPayload(contact) {
+  const idHex = normalizeNodeId(contact.id).toString('hex');
+  return JSON.stringify({
+    id: idHex,
+    address: contact.address !== undefined ? contact.address : null,
+    port: contact.port !== undefined ? contact.port : null,
+    identityPublicKey: contact.identityPublicKey || null,
+    timestamp: contact.timestamp !== undefined ? contact.timestamp : 0
+  });
+}
+
+function signContactRecord(contact, privateKey) {
+  if (!contact || !contact.id) {
+    throw new TypeError('Invalid contact: id required');
+  }
+  const keyObj = typeof privateKey === 'string'
+    ? crypto.createPrivateKey({ key: Buffer.from(privateKey, 'hex'), format: 'der', type: 'pkcs8' })
+    : privateKey;
+  const payloadBuf = Buffer.from(canonicalContactPayload(contact), 'utf8');
+  return crypto.sign(null, payloadBuf, keyObj).toString('hex');
+}
+
+function verifyContactRecord(contact) {
+  if (!contact || !contact.id || !contact.identityPublicKey || !contact.contactSignature) {
+    return false;
+  }
+  try {
+    const pubObj = typeof contact.identityPublicKey === 'string'
+      ? crypto.createPublicKey({ key: Buffer.from(contact.identityPublicKey, 'hex'), format: 'der', type: 'spki' })
+      : contact.identityPublicKey;
+    const payloadBuf = Buffer.from(canonicalContactPayload(contact), 'utf8');
+    const sigBuf = Buffer.isBuffer(contact.contactSignature)
+      ? contact.contactSignature
+      : Buffer.from(String(contact.contactSignature), 'hex');
+    return crypto.verify(null, payloadBuf, pubObj, sigBuf);
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Computes the 160-bit XOR distance metric between two binary Buffers.
@@ -51,13 +156,11 @@ function compareDistance(distA, distB) {
 function normalizeNodeId(rawId) {
   if (Buffer.isBuffer(rawId)) {
     if (rawId.length === ID_BYTES) return Buffer.from(rawId);
-    if (rawId.length > ID_BYTES) return Buffer.from(rawId.subarray(0, ID_BYTES));
     return Buffer.from(crypto.createHash('sha256').update(rawId).digest().subarray(0, ID_BYTES));
   }
   if (rawId instanceof Uint8Array) {
     const buf = Buffer.from(rawId);
     if (buf.length === ID_BYTES) return buf;
-    if (buf.length > ID_BYTES) return Buffer.from(buf.subarray(0, ID_BYTES));
     return Buffer.from(crypto.createHash('sha256').update(buf).digest().subarray(0, ID_BYTES));
   }
   if (typeof rawId === 'string') {
@@ -252,6 +355,8 @@ class RoutingTable extends EventEmitter {
     this.localIdBuffer = normalizeNodeId(localId);
     this.localId = this.localIdBuffer.toString('hex');
     this.k = options.k || DEFAULT_K;
+    this.allowLoopback = options.allowLoopback !== undefined ? Boolean(options.allowLoopback) : true;
+    this.requireSignedContacts = Boolean(options.requireSignedContacts);
 
     // 160 buckets for 160 bit distance
     this.buckets = [];
@@ -294,6 +399,17 @@ class RoutingTable extends EventEmitter {
   addContact(contact) {
     if (!contact || !contact.id) {
       throw new TypeError('Invalid contact: missing id');
+    }
+    const endpointCheck = validateContactEndpoint(contact, { allowLoopback: this.allowLoopback });
+    if (!endpointCheck.valid) {
+      return { status: 'REJECTED', reason: endpointCheck.reason };
+    }
+    if (this.requireSignedContacts) {
+      if (!verifyContactRecord(contact)) {
+        return { status: 'REJECTED', reason: 'Invalid or missing Ed25519 contact signature' };
+      }
+    } else if (contact.contactSignature !== undefined && !verifyContactRecord(contact)) {
+      return { status: 'REJECTED', reason: 'Invalid Ed25519 contact signature' };
     }
     const targetBuffer = normalizeNodeId(contact.id);
     if (targetBuffer.equals(this.localIdBuffer)) {
@@ -391,9 +507,20 @@ class KademliaDHT extends EventEmitter {
     this.k = options.k || DEFAULT_K;
     this.alpha = options.alpha || DEFAULT_ALPHA;
     this.storageTtlMs = options.storageTtlMs || 3600000; // 1 hour default TTL for stored values
+    this.maxTtlMs = options.maxTtlMs || DEFAULT_MAX_TTL_MS;
+    this.maxStoreEntries = options.maxStoreEntries || DEFAULT_MAX_STORE_ENTRIES;
+    this.maxValueBytes = options.maxValueBytes || DEFAULT_MAX_VALUE_BYTES;
+    this.maxLookupIterations = options.maxLookupIterations || DEFAULT_MAX_LOOKUP_ITERATIONS;
+    this.maxCandidates = options.maxCandidates || DEFAULT_MAX_LOOKUP_CANDIDATES;
+    this.allowLoopback = options.allowLoopback !== undefined ? Boolean(options.allowLoopback) : true;
+    this.requireSignedContacts = Boolean(options.requireSignedContacts);
     this.maxFailures = typeof options.maxFailures === 'number' ? options.maxFailures : 3;
 
-    this.routingTable = new RoutingTable(this.localIdBuffer, { k: this.k });
+    this.routingTable = new RoutingTable(this.localIdBuffer, {
+      k: this.k,
+      allowLoopback: this.allowLoopback,
+      requireSignedContacts: this.requireSignedContacts
+    });
     // Local key-value store: key (hex/string) -> { value, publisher, storedAt, expiresAt }
     this.store = new Map();
 
@@ -402,6 +529,8 @@ class KademliaDHT extends EventEmitter {
 
     // Peer failure counter: peerId -> consecutive failure count
     this._peerFailures = new Map();
+    // Deduplication map for per-bucket ping-and-evict checks
+    this._pendingBucketEvictions = new Map();
 
     // RPC transport hook: function(targetContact, rpcType, payload) => Promise<response>
     this.rpcHandler = typeof options.rpcHandler === 'function' ? options.rpcHandler : null;
@@ -413,34 +542,60 @@ class KademliaDHT extends EventEmitter {
     }
   }
 
+  static signContact(contact, privateKey) {
+    return signContactRecord(contact, privateKey);
+  }
+
+  static verifyContact(contact) {
+    return verifyContactRecord(contact);
+  }
+
   setRpcHandler(fn) {
     if (typeof fn !== 'function') throw new TypeError('RPC handler must be a function');
     this.rpcHandler = fn;
   }
 
   /**
-   * Pings the stale contact when a bucket is full. If unreachable, evicts it
-   * and inserts the candidate contact.
+   * Pings the stale contact when a bucket is full (deduplicated per bucket).
+   * If unreachable, evicts it and inserts the candidate contact.
    * @param {object} staleContact
    * @param {object} candidateContact
    * @returns {Promise<boolean>}
    */
   async pingAndEvict(staleContact, candidateContact) {
     if (!this.rpcHandler || !staleContact || !candidateContact) return false;
+    let bucketKey;
     try {
-      const res = await this.rpcHandler(staleContact, 'PING', {});
-      if (res && res.type === 'PONG') {
-        // Stale contact is alive: refresh to tail
-        this.routingTable.addContact(staleContact);
-        return false;
-      }
-      throw new Error('Invalid PING response');
+      const staleBuf = normalizeNodeId(staleContact.id);
+      bucketKey = getBucketIndex(this.localIdBuffer, staleBuf);
     } catch {
-      // Stale contact unreachable: evict and insert candidate
-      this.routingTable.removeContact(staleContact.id);
-      this.routingTable.addContact(candidateContact);
-      return true;
+      return false;
     }
+    if (this._pendingBucketEvictions.has(bucketKey)) {
+      return this._pendingBucketEvictions.get(bucketKey);
+    }
+    const op = (async () => {
+      try {
+        const res = await this.rpcHandler(staleContact, 'PING', {});
+        if (res && res.type === 'PONG') {
+          // Stale contact is alive: refresh to tail
+          this.routingTable.addContact(staleContact);
+          return false;
+        }
+        throw new Error('Invalid PING response');
+      } catch {
+        // Stale contact unreachable: evict and insert candidate
+        this.routingTable.removeContact(staleContact.id);
+        this.routingTable.addContact(candidateContact);
+        return true;
+      } finally {
+        if (this._pendingBucketEvictions.get(bucketKey) === op) {
+          this._pendingBucketEvictions.delete(bucketKey);
+        }
+      }
+    })();
+    this._pendingBucketEvictions.set(bucketKey, op);
+    return op;
   }
 
   /**
@@ -523,9 +678,24 @@ class KademliaDHT extends EventEmitter {
     if (typeof key !== 'string' || !key) {
       throw new TypeError('Invalid key: must be a non-empty string');
     }
-    const ttl = (typeof options.ttlMs === 'number' && Number.isFinite(options.ttlMs) && options.ttlMs >= 0)
+    if (value !== undefined) {
+      const serialized = JSON.stringify(value);
+      if (serialized !== undefined && Buffer.byteLength(serialized, 'utf8') > this.maxValueBytes) {
+        throw new RangeError(`DHT value exceeds maxValueBytes (${this.maxValueBytes})`);
+      }
+    }
+    const rawTtl = (typeof options.ttlMs === 'number' && Number.isFinite(options.ttlMs) && options.ttlMs >= 0)
       ? options.ttlMs
       : this.storageTtlMs;
+    const ttl = Math.min(rawTtl, this.maxTtlMs);
+    if (!this.store.has(key) && this.store.size >= this.maxStoreEntries) {
+      this.purgeExpired();
+      while (this.store.size >= this.maxStoreEntries) {
+        const oldestKey = this.store.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.store.delete(oldestKey);
+      }
+    }
     const now = Date.now();
     const entry = {
       key,
@@ -534,6 +704,7 @@ class KademliaDHT extends EventEmitter {
       storedAt: now,
       expiresAt: now + ttl
     };
+    this.store.delete(key);
     this.store.set(key, entry);
     this.emit('valueStored', { key, publisher: entry.publisher });
     return entry;
@@ -628,8 +799,11 @@ class KademliaDHT extends EventEmitter {
       throw new TypeError('Invalid RPC: missing senderContact');
     }
 
-    // Refresh sender in routing table
+    // Refresh sender in routing table (reject invalid/unsigned contacts fail-closed)
     const addRes = this.routingTable.addContact(senderContact);
+    if (addRes && addRes.status === 'REJECTED') {
+      throw new Error(`Invalid senderContact: ${addRes.reason}`);
+    }
     if (addRes && addRes.status === 'FULL') {
       this.pingAndEvict(addRes.staleContact, addRes.candidateContact).catch(() => {});
     }
@@ -688,8 +862,8 @@ class KademliaDHT extends EventEmitter {
     const targetBuffer = normalizeNodeId(targetId);
     const targetKey = targetBuffer.toString('hex');
 
-    // Initial shortlist: alpha closest from local routing table
-    const shortlist = this.routingTable.findClosestNodes(targetBuffer, this.alpha);
+    // Initial shortlist: k closest from local routing table
+    const shortlist = this.routingTable.findClosestNodes(targetBuffer, this.k);
     const contacted = new Set();
     const candidateMap = new Map();
 
@@ -698,8 +872,10 @@ class KademliaDHT extends EventEmitter {
     }
 
     let unqueried = shortlist.filter((c) => !contacted.has(c.id));
+    let iterations = 0;
 
-    while (unqueried.length > 0) {
+    while (unqueried.length > 0 && iterations < this.maxLookupIterations) {
+      iterations++;
       // Pick up to alpha unqueried nodes closest to target
       const batch = unqueried
         .map((c) => ({ contact: c, dist: xorDistance(c.idBuffer, targetBuffer) }))
@@ -716,6 +892,9 @@ class KademliaDHT extends EventEmitter {
           if (res && Array.isArray(res.nodes)) {
             for (const n of res.nodes) {
               if (!n || !n.id) continue;
+              const epCheck = validateContactEndpoint(n, { allowLoopback: this.allowLoopback });
+              if (!epCheck.valid) continue;
+              if (this.requireSignedContacts && !verifyContactRecord(n)) continue;
               let nBuf;
               try {
                 nBuf = normalizeNodeId(n.id);
@@ -724,7 +903,7 @@ class KademliaDHT extends EventEmitter {
               }
               if (nBuf.equals(this.localIdBuffer)) continue;
               const nHex = nBuf.toString('hex');
-              if (!candidateMap.has(nHex)) {
+              if (!candidateMap.has(nHex) && candidateMap.size < this.maxCandidates) {
                 const normalizedPeer = {
                   ...n,
                   id: nHex,
@@ -793,7 +972,7 @@ class KademliaDHT extends EventEmitter {
     }
 
     const keyBuffer = normalizeNodeId(key);
-    const shortlist = this.routingTable.findClosestNodes(keyBuffer, this.alpha);
+    const shortlist = this.routingTable.findClosestNodes(keyBuffer, this.k);
     const contacted = new Set();
     const candidateMap = new Map();
 
@@ -802,8 +981,10 @@ class KademliaDHT extends EventEmitter {
     }
 
     let unqueried = shortlist.filter((c) => !contacted.has(c.id));
+    let iterations = 0;
 
-    while (unqueried.length > 0) {
+    while (unqueried.length > 0 && iterations < this.maxLookupIterations) {
+      iterations++;
       // Pick up to alpha unqueried nodes sorted by XOR distance to key
       const batch = unqueried
         .map((c) => ({ contact: c, dist: xorDistance(c.idBuffer, keyBuffer) }))
@@ -827,6 +1008,9 @@ class KademliaDHT extends EventEmitter {
           } else if (res && Array.isArray(res.nodes)) {
             for (const n of res.nodes) {
               if (!n || !n.id) continue;
+              const epCheck = validateContactEndpoint(n, { allowLoopback: this.allowLoopback });
+              if (!epCheck.valid) continue;
+              if (this.requireSignedContacts && !verifyContactRecord(n)) continue;
               let nBuf;
               try {
                 nBuf = normalizeNodeId(n.id);
@@ -835,7 +1019,7 @@ class KademliaDHT extends EventEmitter {
               }
               if (nBuf.equals(this.localIdBuffer)) continue;
               const nHex = nBuf.toString('hex');
-              if (!candidateMap.has(nHex)) {
+              if (!candidateMap.has(nHex) && candidateMap.size < this.maxCandidates) {
                 const normalizedPeer = {
                   ...n,
                   id: nHex,
@@ -862,7 +1046,11 @@ class KademliaDHT extends EventEmitter {
 
       if (hasFound) {
         // Cache value locally (Kademlia caching heuristic)
-        this.storeLocal(key, foundValue);
+        try {
+          this.storeLocal(key, foundValue);
+        } catch {
+          // Ignore local cache rejection on oversized values
+        }
         return { found: true, value: foundValue, provider: valueProvider };
       }
 
@@ -933,11 +1121,21 @@ class KademliaDHT extends EventEmitter {
   }
 
   /**
-   * Gracefully tears down DHT node and clears background sweep intervals.
+   * Gracefully tears down DHT node and clears background sweep intervals, routing state, and failure maps.
    */
   destroy() {
     this.stopPeriodicSweep();
     this.store.clear();
+    this._peerFailures.clear();
+    this._pendingBucketEvictions.clear();
+    this.bootstrapNodes.length = 0;
+    if (this.routingTable) {
+      for (const bucket of this.routingTable.buckets) {
+        bucket.contacts.length = 0;
+        bucket.replacementCache.length = 0;
+      }
+      this.routingTable.removeAllListeners();
+    }
     this.removeAllListeners();
   }
 }
@@ -951,6 +1149,9 @@ module.exports = {
   normalizeNodeId,
   getBucketIndex,
   generateRandomIdInBucket,
+  validateContactEndpoint,
+  signContactRecord,
+  verifyContactRecord,
   DEFAULT_K,
   DEFAULT_ALPHA,
   ID_BITS,
