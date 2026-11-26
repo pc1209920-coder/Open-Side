@@ -1306,7 +1306,7 @@ class P2PNode extends EventEmitter {
     return stream;
   }
 
-  _writeFrame(socket, payload) {
+  _writeFrame(socket, payload, format) {
     return new Promise((resolve, reject) => {
       if (!socket || socket.destroyed || !socket.writable) {
         reject(new SocketDestroyedError('Cannot write to closed or destroyed socket'));
@@ -1315,7 +1315,7 @@ class P2PNode extends EventEmitter {
 
       let frame;
       try {
-        frame = this.encodeFrame(payload);
+        frame = this.encodeFrame(payload, format);
       } catch (err) {
         reject(err);
         return;
@@ -1662,7 +1662,7 @@ class P2PNode extends EventEmitter {
       ack.signature = this.crypto.signAttestation(transcript);
     }
 
-    this._writeFrame(socket, ack).catch((err) => {
+    this._writeFrame(socket, ack, 'json').catch((err) => {
       this._failSocket(socket, err);
     });
 
@@ -1879,7 +1879,7 @@ class P2PNode extends EventEmitter {
 
       this._recordHandshakeNonce(this.nodeId, handshakeFrame.nonce);
 
-      this._writeFrame(socket, handshakeFrame).catch((err) => {
+      this._writeFrame(socket, handshakeFrame, 'json').catch((err) => {
         if (meta.pendingHandshake) {
           this._failSocket(socket, err);
         }
@@ -2130,6 +2130,9 @@ class P2PNode extends EventEmitter {
           break;
         } catch (err) {
           lastErr = err;
+          if (/Anti-replay|Replay detected|Timestamp/i.test(err.message)) {
+            break;
+          }
         }
       }
       if (!decrypted) {

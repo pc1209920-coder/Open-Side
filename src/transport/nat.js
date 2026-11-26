@@ -591,12 +591,21 @@ class StunClient extends EventEmitter {
    * @param {object} [options]
    * @param {Array<{host: string, port: number}>} [options.servers]
    * @param {number} [options.defaultTimeoutMs]
+   * @param {'strict'|'balanced'|'local'} [options.privacyMode='balanced']
    */
   constructor(options = {}) {
     super();
-    this.servers = Array.isArray(options.servers) && options.servers.length > 0
-      ? options.servers
-      : DEFAULT_STUN_SERVERS;
+    this.privacyMode = options.privacyMode || PRIVACY_MODES.BALANCED;
+    if (!Object.values(PRIVACY_MODES).includes(this.privacyMode)) {
+      throw new TypeError(`Invalid privacyMode: ${this.privacyMode}`);
+    }
+    if (Array.isArray(options.servers) && options.servers.length > 0) {
+      this.servers = options.servers;
+    } else if (this.privacyMode === PRIVACY_MODES.STRICT || this.privacyMode === PRIVACY_MODES.LOCAL) {
+      this.servers = [];
+    } else {
+      this.servers = DEFAULT_STUN_SERVERS;
+    }
     this.defaultTimeoutMs = typeof options.defaultTimeoutMs === 'number'
       ? options.defaultTimeoutMs
       : 3000;
@@ -625,14 +634,22 @@ class StunClient extends EventEmitter {
     }
 
     if (stunHost) {
-      return this._querySingleServer(stunHost, stunPort, timeoutMs, options.socket);
+      return this._querySingleServer(stunHost, stunPort, timeoutMs, options.socket, options);
+    }
+
+    if (this.servers.length === 0) {
+      const privErr = new Error(
+        `Third-party STUN probing disabled in '${this.privacyMode}' privacyMode; provide explicit stunHost or servers`
+      );
+      privErr.code = 'ERR_PRIVACY_STUN_DISABLED';
+      throw privErr;
     }
 
     // Try multiple configured servers
     const errors = [];
     for (const server of this.servers) {
       try {
-        const res = await this._querySingleServer(server.host, server.port, timeoutMs, options.socket);
+        const res = await this._querySingleServer(server.host, server.port, timeoutMs, options.socket, options);
         return res;
       } catch (err) {
         errors.push({ server: `${server.host}:${server.port}`, error: err.message });
@@ -645,22 +662,34 @@ class StunClient extends EventEmitter {
   }
 
   /**
-   * Performs a single STUN request-response query.
+   * Performs a single STUN request-response query with RFC 5389 RTO retransmissions and rinfo verification.
    * @private
    */
-  async _querySingleServer(host, port, timeoutMs, externalSocket = null) {
-    const socket = externalSocket || dgram.createSocket('udp4');
+  async _querySingleServer(host, port, timeoutMs, externalSocket = null, queryOptions = {}) {
+    const isIPv6Target = net.isIPv6(host);
+    const socket = externalSocket || dgram.createSocket(isIPv6Target ? 'udp6' : 'udp4');
     const ownsSocket = !externalSocket;
-    const req = encodeStunMessage({ type: STUN_MSG_TYPE.BINDING_REQUEST });
+    const req = encodeStunMessage({
+      type: STUN_MSG_TYPE.BINDING_REQUEST,
+      attributes: Array.isArray(queryOptions.attributes) ? queryOptions.attributes : []
+    });
     const startTime = Date.now();
+    const allowChangedIp = Boolean(queryOptions && queryOptions.allowChangedIp);
+    const allowChangedPort = Boolean(queryOptions && queryOptions.allowChangedPort);
+    const expectedNormIp = net.isIP(host) ? normalizeIpForCompare(host) : null;
 
     return new Promise((resolve, reject) => {
       let timer = null;
+      const rtoTimers = [];
       let settled = false;
 
       const cleanup = () => {
         settled = true;
         if (timer) clearTimeout(timer);
+        for (const t of rtoTimers) {
+          clearTimeout(t);
+        }
+        rtoTimers.length = 0;
         socket.removeListener('message', onMessage);
         socket.removeListener('error', onError);
         if (ownsSocket) {
@@ -678,6 +707,14 @@ class StunClient extends EventEmitter {
 
       const onMessage = (msg, rinfo) => {
         if (settled) return;
+        if (rinfo) {
+          if (!allowChangedPort && typeof rinfo.port === 'number' && rinfo.port !== port) {
+            return;
+          }
+          if (!allowChangedIp && expectedNormIp && rinfo.address && normalizeIpForCompare(rinfo.address) !== expectedNormIp) {
+            return;
+          }
+        }
         try {
           const parsed = parseStunMessage(msg);
           // Verify transaction ID matches
@@ -705,7 +742,8 @@ class StunClient extends EventEmitter {
             port: parsed.endpoint.port,
             family: parsed.endpoint.family,
             rttMs,
-            server: { host, port }
+            server: { host, port },
+            source: rinfo ? { ip: rinfo.address, port: rinfo.port } : null
           });
         } catch (err) {
           // If parse fails or unrelated packet, ignore
@@ -720,20 +758,39 @@ class StunClient extends EventEmitter {
         cleanup();
         reject(new Error(`STUN request to ${host}:${port} timed out after ${timeoutMs}ms`));
       }, timeoutMs);
+      if (typeof timer.unref === 'function') {
+        timer.unref();
+      }
 
-      // Send the binding request packet with synchronous error trapping
-      try {
-        socket.send(req.buffer, 0, req.buffer.length, port, host, (err) => {
-          if (err && !settled) {
+      const sendRequest = () => {
+        if (settled) return;
+        try {
+          socket.send(req.buffer, 0, req.buffer.length, port, host, (err) => {
+            if (err && !settled) {
+              cleanup();
+              reject(err);
+            }
+          });
+        } catch (sendErr) {
+          if (!settled) {
             cleanup();
-            reject(err);
+            reject(sendErr);
           }
-        });
-      } catch (sendErr) {
-        if (!settled) {
-          cleanup();
-          reject(sendErr);
         }
+      };
+
+      // RFC 5389 §7.2.1 RTO retransmissions within timeoutMs
+      sendRequest();
+      let delayAccum = 500;
+      let rtoStep = 500;
+      while (delayAccum < timeoutMs) {
+        const rtoTimer = setTimeout(sendRequest, delayAccum);
+        if (typeof rtoTimer.unref === 'function') {
+          rtoTimer.unref();
+        }
+        rtoTimers.push(rtoTimer);
+        rtoStep *= 2;
+        delayAccum += rtoStep;
       }
     });
   }
@@ -747,34 +804,47 @@ class NatTraversal extends EventEmitter {
    * @param {object} [options]
    * @param {StunClient} [options.stunClient]
    * @param {Array<{host: string, port: number}>} [options.stunServers]
+   * @param {'strict'|'balanced'|'local'} [options.privacyMode='balanced']
    */
   constructor(options = {}) {
     super();
-    this.stunClient = options.stunClient || new StunClient({ servers: options.stunServers });
+    this.privacyMode = options.privacyMode || (options.stunClient && options.stunClient.privacyMode) || PRIVACY_MODES.BALANCED;
+    this.stunClient = options.stunClient || new StunClient({
+      servers: options.stunServers,
+      privacyMode: this.privacyMode
+    });
   }
 
   /**
-   * Classifies the local NAT mapping behavior according to RFC 3489 / RFC 4787 logic:
-   * Probes across multiple STUN servers using the same local socket to determine:
+   * Classifies the local NAT mapping and filtering behavior according to RFC 3489 / RFC 4787:
    * - OPEN_INTERNET: Public IP matches local socket address or interface address
-   * - FULL_CONE: External IP:port remains identical regardless of destination STUN server (Endpoint-Independent Mapping)
-   * - RESTRICTED_CONE / PORT_RESTRICTED_CONE
-   * - SYMMETRIC: Different external mapped ports for different destination servers
+   * - FULL_CONE: EIM + responds to CHANGE-REQUEST (changeIp=true, changePort=true)
+   * - RESTRICTED_CONE: EIM + rejects changeIp+changePort, responds to CHANGE-REQUEST (changePort=true)
+   * - PORT_RESTRICTED_CONE: EIM + rejects both CHANGE-REQUEST probes
+   * - SYMMETRIC: Different external mapped ports/IPs for different destination servers
    * - UDP_BLOCKED: No STUN responses received
    *
    * @param {object} [options]
    * @param {number} [options.timeoutMs=2500]
+   * @param {number} [options.changeRequestTimeoutMs]
    * @param {Array<{host: string, port: number}>} [options.servers]
    * @returns {Promise<{ natType: string, publicIp: string, mappings: Array<{ server: string, endpoint: object }> }>}
    */
   async detectNatType(options = {}) {
     const timeoutMs = options.timeoutMs || 2500;
+    const changeTimeoutMs = options.changeRequestTimeoutMs || Math.min(timeoutMs, 500);
     const probeServers = options.servers || this.stunClient.servers.slice(0, 3);
+    if (probeServers.length === 0 && (this.privacyMode === PRIVACY_MODES.STRICT || this.privacyMode === PRIVACY_MODES.LOCAL)) {
+      const privErr = new Error(`NAT detection via default third-party STUN servers disabled in '${this.privacyMode}' privacyMode`);
+      privErr.code = 'ERR_PRIVACY_STUN_DISABLED';
+      throw privErr;
+    }
     if (probeServers.length < 2) {
       throw new Error('At least 2 STUN servers required to classify NAT type accurately');
     }
 
-    const socket = dgram.createSocket('udp4');
+    const useIPv6 = probeServers.every((s) => net.isIPv6(s.host));
+    const socket = dgram.createSocket(useIPv6 ? 'udp6' : 'udp4');
     socket.on('error', () => {}); // Fallback handler to prevent unhandled error crash
     await bindSocketAsync(socket, 0);
 
@@ -809,9 +879,11 @@ class NatTraversal extends EventEmitter {
       }
 
       const primary = mappings[0].endpoint;
+      const normPrimaryIp = normalizeIpForCompare(primary.ip);
+      const normLocalAddr = normalizeIpForCompare(localAddress.address);
       const isLoopbackMatch = (localAddress.address === '0.0.0.0' || localAddress.address === '127.0.0.1' || localAddress.address === '::' || localAddress.address === '::1') &&
-        (primary.ip === '127.0.0.1' || primary.ip === '::1');
-      const isPublicMatch = (primary.ip === localAddress.address || isLoopbackMatch || isLocalInterfaceAddress(primary.ip)) && primary.port === localAddress.port;
+        (normPrimaryIp === '127.0.0.1' || normPrimaryIp === '0000:0000:0000:0000:0000:0000:0000:0001');
+      const isPublicMatch = (normPrimaryIp === normLocalAddr || isLoopbackMatch || isLocalInterfaceAddress(primary.ip)) && primary.port === localAddress.port;
 
       if (mappings.length === 1) {
         return {
@@ -824,7 +896,7 @@ class NatTraversal extends EventEmitter {
 
       // Compare external endpoints across multiple servers
       const distinctPorts = new Set(mappings.map((m) => m.endpoint.port));
-      const distinctIps = new Set(mappings.map((m) => m.endpoint.ip));
+      const distinctIps = new Set(mappings.map((m) => normalizeIpForCompare(m.endpoint.ip)));
 
       if (isPublicMatch) {
         return {
@@ -845,14 +917,56 @@ class NatTraversal extends EventEmitter {
         };
       }
 
-      // Same mapped IP and Port for different destination STUN servers -> CONE NAT
-      // (Endpoint-Independent Mapping)
-      return {
-        natType: NAT_TYPE.FULL_CONE,
-        publicIp: primary.ip,
-        localEndpoint: localAddress,
-        mappings
-      };
+      // Same mapped IP and Port across servers (Endpoint-Independent Mapping) -> test filtering via CHANGE-REQUEST
+      const primaryServer = probeServers[0];
+      try {
+        await this.stunClient.discoverPublicEndpoint(
+          primaryServer.host,
+          primaryServer.port,
+          changeTimeoutMs,
+          {
+            socket,
+            attributes: [encodeChangeRequestAttr(true, true)],
+            allowChangedIp: true,
+            allowChangedPort: true
+          }
+        );
+        return {
+          natType: NAT_TYPE.FULL_CONE,
+          publicIp: primary.ip,
+          localEndpoint: localAddress,
+          mappings
+        };
+      } catch (_) {
+        // Did not receive packet from alternate IP+Port; try changePort only
+      }
+
+      try {
+        await this.stunClient.discoverPublicEndpoint(
+          primaryServer.host,
+          primaryServer.port,
+          changeTimeoutMs,
+          {
+            socket,
+            attributes: [encodeChangeRequestAttr(false, true)],
+            allowChangedIp: false,
+            allowChangedPort: true
+          }
+        );
+        return {
+          natType: NAT_TYPE.RESTRICTED_CONE,
+          publicIp: primary.ip,
+          localEndpoint: localAddress,
+          mappings
+        };
+      } catch (_) {
+        return {
+          natType: NAT_TYPE.PORT_RESTRICTED_CONE,
+          publicIp: primary.ip,
+          localEndpoint: localAddress,
+          mappings
+        };
+      }
     } finally {
       try {
         socket.close();
@@ -883,7 +997,12 @@ class UdpHolePuncher extends EventEmitter {
    */
   constructor(options = {}) {
     super();
-    this.stunClient = options.stunClient || new StunClient();
+    this.privacyMode = options.privacyMode || PRIVACY_MODES.BALANCED;
+    this.stunClient = options.stunClient || new StunClient({
+      privacyMode: this.privacyMode,
+      servers: options.stunServers
+    });
+    this.sessionSecret = options.sessionSecret || null;
     this.socket = options.socket || null;
     this.ownsSocket = !options.socket;
     this.punchIntervalMs = options.punchIntervalMs || 100;
@@ -967,8 +1086,29 @@ class UdpHolePuncher extends EventEmitter {
     const targetIp = remoteCoordinates.ip;
     const targetPort = remoteCoordinates.port;
     const timeoutMs = options.timeoutMs || 5000;
-    const magicSync = Buffer.from('OPEN_SIDE_PUNCH_SYNC');
-    const magicAck = Buffer.from('OPEN_SIDE_PUNCH_ACK');
+    const sessionSecret = options.sessionSecret !== undefined ? options.sessionSecret : this.sessionSecret;
+    const requireAuth = Boolean(sessionSecret || options.requireAuth);
+    const punchNonce = crypto.randomBytes(16).toString('hex');
+
+    const computePunchHmac = (kind, nonce) => crypto
+      .createHmac('sha256', sessionSecret)
+      .update(`${kind}:${nonce}`)
+      .digest('hex');
+
+    const verifyPunchHmac = (kind, nonce, macHex) => {
+      if (!sessionSecret || typeof nonce !== 'string' || typeof macHex !== 'string' || !/^[0-9a-fA-F]{64}$/.test(macHex)) {
+        return false;
+      }
+      const expected = Buffer.from(computePunchHmac(kind, nonce), 'hex');
+      const actual = Buffer.from(macHex, 'hex');
+      return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
+    };
+
+    const syncPacket = sessionSecret
+      ? Buffer.from(`OPEN_SIDE_PUNCH_V2:SYNC:${punchNonce}:${computePunchHmac('SYNC', punchNonce)}`, 'utf8')
+      : Buffer.from('OPEN_SIDE_PUNCH_SYNC');
+    const legacySync = Buffer.from('OPEN_SIDE_PUNCH_SYNC');
+    const legacyAck = Buffer.from('OPEN_SIDE_PUNCH_ACK');
 
     this.isPunching = true;
     const startTime = Date.now();
@@ -1008,14 +1148,59 @@ class UdpHolePuncher extends EventEmitter {
         if (settled) return;
 
         // Verify sender IP if targetIp is a valid IP address to avoid spoofed replies
-        if (net.isIP(targetIp) && rinfo.address !== targetIp) {
+        if (net.isIP(targetIp) && normalizeIpForCompare(rinfo.address) !== normalizeIpForCompare(targetIp)) {
           return;
         }
 
-        if (msg.equals(magicSync)) {
+        if (sessionSecret) {
+          const text = msg.toString('utf8');
+          if (text.startsWith('OPEN_SIDE_PUNCH_V2:')) {
+            const parts = text.split(':');
+            if (parts.length === 4) {
+              const [, kind, rxNonce, rxMac] = parts;
+              if (kind === 'SYNC' && verifyPunchHmac('SYNC', rxNonce, rxMac)) {
+                const ackPacket = Buffer.from(`OPEN_SIDE_PUNCH_V2:ACK:${rxNonce}:${computePunchHmac('ACK', rxNonce)}`, 'utf8');
+                try {
+                  this.socket.send(ackPacket, 0, ackPacket.length, rinfo.port, rinfo.address);
+                } catch (_) {}
+                cleanup();
+                resolve({
+                  success: true,
+                  authenticated: true,
+                  remote: { ip: rinfo.address, port: rinfo.port },
+                  rttMs: Date.now() - startTime
+                });
+                return;
+              }
+              if (kind === 'ACK' && rxNonce === punchNonce && verifyPunchHmac('ACK', rxNonce, rxMac)) {
+                cleanup();
+                resolve({
+                  success: true,
+                  authenticated: true,
+                  remote: { ip: rinfo.address, port: rinfo.port },
+                  rttMs: Date.now() - startTime
+                });
+                return;
+              }
+            }
+          }
+          // Reject unauthenticated static sync/ack packets when sessionSecret is configured
+          if (msg.equals(legacySync) || msg.equals(legacyAck)) {
+            this.emit('warn', new Error('Rejected unauthenticated hole-punch packet'));
+            return;
+          }
+          this.emit('data', msg, rinfo);
+          return;
+        }
+
+        if (requireAuth) {
+          return;
+        }
+
+        if (msg.equals(legacySync)) {
           // Immediately reply with ACK to open remote state
           try {
-            this.socket.send(magicAck, 0, magicAck.length, rinfo.port, rinfo.address);
+            this.socket.send(legacyAck, 0, legacyAck.length, rinfo.port, rinfo.address);
           } catch (_) {}
           cleanup();
           resolve({
@@ -1023,7 +1208,7 @@ class UdpHolePuncher extends EventEmitter {
             remote: { ip: rinfo.address, port: rinfo.port },
             rttMs: Date.now() - startTime
           });
-        } else if (msg.equals(magicAck)) {
+        } else if (msg.equals(legacyAck)) {
           cleanup();
           resolve({
             success: true,
@@ -1042,7 +1227,7 @@ class UdpHolePuncher extends EventEmitter {
         if (settled) return;
         attempts++;
         try {
-          this.socket.send(magicSync, 0, magicSync.length, targetPort, targetIp, (err) => {
+          this.socket.send(syncPacket, 0, syncPacket.length, targetPort, targetIp, (err) => {
             if (err) {
               this.emit('warn', err);
             }
@@ -1058,6 +1243,9 @@ class UdpHolePuncher extends EventEmitter {
       };
 
       this._punchTimer = setInterval(sendPunch, this.punchIntervalMs);
+      if (typeof this._punchTimer.unref === 'function') {
+        this._punchTimer.unref();
+      }
       sendPunch(); // First packet immediate
 
       timeoutTimer = setTimeout(() => {
@@ -1065,6 +1253,9 @@ class UdpHolePuncher extends EventEmitter {
         cleanup();
         reject(new Error(`Hole punching to ${targetIp}:${targetPort} timed out after ${timeoutMs}ms`));
       }, timeoutMs);
+      if (typeof timeoutTimer.unref === 'function') {
+        timeoutTimer.unref();
+      }
     });
   }
 
@@ -1097,6 +1288,7 @@ module.exports = {
   STUN_MSG_TYPE,
   STUN_ATTR_TYPE,
   NAT_TYPE,
+  PRIVACY_MODES,
   DEFAULT_STUN_SERVERS,
   encodeStunMessage,
   encodeXorMappedAddressAttr,
@@ -1106,6 +1298,7 @@ module.exports = {
   decodeXorMappedAddress,
   decodeMappedAddress,
   decodeErrorCode,
+  expandIpv6,
   bindSocketAsync,
   isLocalInterfaceAddress,
   StunClient,

@@ -160,28 +160,115 @@ function encodeFrame(data, options = {}) {
 class FrameParser {
   constructor(options = {}) {
     this.maxPayloadLength = options.maxPayloadLength || 64 * 1024 * 1024; // 64MB default
-    this.buffer = Buffer.alloc(0);
+    this._chunks = [];
+    this._totalBytes = 0;
     this.state = 0; // 0: header (2 bytes), 1: extended len / mask key, 2: payload
     this.currentFrame = null;
+    this.headerSize = 0;
+  }
+
+  _resetParser() {
+    this._chunks.length = 0;
+    this._totalBytes = 0;
+    this.state = 0;
+    this.currentFrame = null;
+    this.headerSize = 0;
+  }
+
+  _peekExact(n) {
+    if (this._chunks.length === 1 || this._chunks[0].length >= n) {
+      return this._chunks[0].subarray(0, n);
+    }
+    const out = Buffer.allocUnsafe(n);
+    let offset = 0;
+    for (let i = 0; i < this._chunks.length && offset < n; i++) {
+      const c = this._chunks[i];
+      const take = Math.min(c.length, n - offset);
+      c.copy(out, offset, 0, take);
+      offset += take;
+    }
+    return out;
+  }
+
+  _consumeBytes(n) {
+    let remaining = n;
+    this._totalBytes -= n;
+    while (remaining > 0 && this._chunks.length > 0) {
+      const head = this._chunks[0];
+      if (head.length <= remaining) {
+        remaining -= head.length;
+        this._chunks.shift();
+      } else {
+        const rem = head.subarray(remaining);
+        this._chunks[0] = (head.buffer.byteLength > 65536 && rem.length * 4 < head.buffer.byteLength)
+          ? Buffer.from(rem)
+          : rem;
+        remaining = 0;
+      }
+    }
+  }
+
+  _takeExact(n) {
+    if (n === 0) return Buffer.allocUnsafe(0);
+    if (this._chunks.length === 1 && this._chunks[0].length === n) {
+      const exact = this._chunks.shift();
+      this._totalBytes -= n;
+      return exact;
+    }
+    if (this._chunks[0].length >= n) {
+      const head = this._chunks[0];
+      const slice = Buffer.from(head.subarray(0, n));
+      if (head.length === n) {
+        this._chunks.shift();
+      } else {
+        const rem = head.subarray(n);
+        this._chunks[0] = (head.buffer.byteLength > 65536 && rem.length * 4 < head.buffer.byteLength)
+          ? Buffer.from(rem)
+          : rem;
+      }
+      this._totalBytes -= n;
+      return slice;
+    }
+    const out = Buffer.allocUnsafe(n);
+    let offset = 0;
+    while (offset < n) {
+      const head = this._chunks[0];
+      const needed = n - offset;
+      if (head.length <= needed) {
+        head.copy(out, offset);
+        offset += head.length;
+        this._chunks.shift();
+      } else {
+        head.copy(out, offset, 0, needed);
+        const rem = head.subarray(needed);
+        this._chunks[0] = (head.buffer.byteLength > 65536 && rem.length * 4 < head.buffer.byteLength)
+          ? Buffer.from(rem)
+          : rem;
+        offset += needed;
+      }
+    }
+    this._totalBytes -= n;
+    return out;
   }
 
   push(chunk) {
     if (chunk && chunk.length > 0) {
-      this.buffer = Buffer.concat([this.buffer, chunk]);
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      this._chunks.push(buf);
+      this._totalBytes += buf.length;
     }
     const frames = [];
 
     while (true) {
       if (this.state === 0) {
-        if (this.buffer.length < 2) break;
-        const b0 = this.buffer[0];
-        const b1 = this.buffer[1];
+        if (this._totalBytes < 2) break;
+        const hdr = this._peekExact(2);
+        const b0 = hdr[0];
+        const b1 = hdr[1];
 
         // RFC 6455 5.2: RSV1, RSV2, RSV3 MUST be 0 unless negotiated via an extension
         if ((b0 & 0x70) !== 0) {
-          this.buffer = Buffer.alloc(0);
-          this.state = 0;
-          this.currentFrame = null;
+          this._resetParser();
           const err = new Error('WebSocket RSV bits must be 0');
           err.code = 1002;
           throw err;
@@ -201,9 +288,7 @@ class FrameParser {
           OPCODES.PONG
         ];
         if (!validOpcodes.includes(opcode)) {
-          this.buffer = Buffer.alloc(0);
-          this.state = 0;
-          this.currentFrame = null;
+          this._resetParser();
           const err = new Error(`WebSocket reserved/unknown opcode: 0x${opcode.toString(16)}`);
           err.code = 1002;
           throw err;
@@ -211,9 +296,7 @@ class FrameParser {
 
         // RFC 6455 5.5: Control frames MUST NOT be fragmented
         if (isControl && !fin) {
-          this.buffer = Buffer.alloc(0);
-          this.state = 0;
-          this.currentFrame = null;
+          this._resetParser();
           const err = new Error('WebSocket control frames cannot be fragmented (FIN must be 1)');
           err.code = 1002;
           throw err;
@@ -224,9 +307,7 @@ class FrameParser {
 
         // RFC 6455 5.5: Control frames MUST have a payload length of 125 bytes or less
         if (isControl && basicLen > 125) {
-          this.buffer = Buffer.alloc(0);
-          this.state = 0;
-          this.currentFrame = null;
+          this._resetParser();
           const err = new Error('WebSocket control frame payload cannot exceed 125 bytes');
           err.code = 1002;
           throw err;
@@ -252,16 +333,15 @@ class FrameParser {
 
       if (this.state === 1) {
         const needed = 2 + this.currentFrame.extraBytesNeeded;
-        if (this.buffer.length < needed) break;
+        if (this._totalBytes < needed) break;
 
+        const hdrBuf = this._takeExact(needed);
         let offset = 2;
         if (this.currentFrame.basicLen === 126) {
-          this.currentFrame.payloadLength = this.buffer.readUInt16BE(offset);
+          this.currentFrame.payloadLength = hdrBuf.readUInt16BE(offset);
           // RFC 6455 5.2: Minimal length representation check
           if (this.currentFrame.payloadLength < 126) {
-            this.buffer = Buffer.alloc(0);
-            this.state = 0;
-            this.currentFrame = null;
+            this._resetParser();
             const err = new Error('WebSocket non-minimal 16-bit payload length representation');
             err.code = 1002;
             throw err;
@@ -269,27 +349,21 @@ class FrameParser {
           offset += 2;
         } else if (this.currentFrame.basicLen === 127) {
           // RFC 6455 5.2: Most significant bit MUST be 0
-          if ((this.buffer[offset] & 0x80) !== 0) {
-            this.buffer = Buffer.alloc(0);
-            this.state = 0;
-            this.currentFrame = null;
+          if ((hdrBuf[offset] & 0x80) !== 0) {
+            this._resetParser();
             const err = new RangeError('WebSocket 64-bit payload length MSB cannot be 1');
             err.code = 1002;
             throw err;
           }
-          const bigLen = this.buffer.readBigUInt64BE(offset);
+          const bigLen = hdrBuf.readBigUInt64BE(offset);
           if (bigLen < 65536n) {
-            this.buffer = Buffer.alloc(0);
-            this.state = 0;
-            this.currentFrame = null;
+            this._resetParser();
             const err = new Error('WebSocket non-minimal 64-bit payload length representation');
             err.code = 1002;
             throw err;
           }
           if (bigLen > BigInt(Number.MAX_SAFE_INTEGER) || Number(bigLen) > this.maxPayloadLength) {
-            this.buffer = Buffer.alloc(0);
-            this.state = 0;
-            this.currentFrame = null;
+            this._resetParser();
             const err = new RangeError('WebSocket payload exceeds maximum allowed size');
             err.code = 1009;
             throw err;
@@ -300,46 +374,36 @@ class FrameParser {
 
         if (this.currentFrame.payloadLength > this.maxPayloadLength) {
           const payloadLen = this.currentFrame.payloadLength;
-          this.buffer = Buffer.alloc(0);
-          this.state = 0;
-          this.currentFrame = null;
+          this._resetParser();
           const err = new RangeError(`WebSocket payload size ${payloadLen} exceeds limit ${this.maxPayloadLength}`);
           err.code = 1009;
           throw err;
         }
 
         if (this.currentFrame.masked) {
-          this.currentFrame.maskKey = this.buffer.subarray(offset, offset + 4);
-          offset += 4;
+          this.currentFrame.maskKey = Buffer.from(hdrBuf.subarray(offset, offset + 4));
         }
 
         this.state = 2;
-        this.headerSize = offset;
       }
 
       if (this.state === 2) {
-        const totalNeeded = this.headerSize + this.currentFrame.payloadLength;
-        if (this.buffer.length < totalNeeded) break;
+        const payloadLen = this.currentFrame.payloadLength;
+        if (this._totalBytes < payloadLen) break;
 
-        const rawPayload = this.buffer.subarray(this.headerSize, totalNeeded);
-        let payload;
+        const payload = this._takeExact(payloadLen);
 
         if (this.currentFrame.masked && this.currentFrame.maskKey) {
-          payload = Buffer.allocUnsafe(rawPayload.length);
           const key = this.currentFrame.maskKey;
-          for (let i = 0; i < rawPayload.length; i++) {
-            payload[i] = rawPayload[i] ^ key[i % 4];
+          for (let i = 0; i < payload.length; i++) {
+            payload[i] ^= key[i % 4];
           }
-        } else {
-          payload = Buffer.from(rawPayload);
         }
 
         // RFC 6455 5.5.1: Close frame payload validation
         if (this.currentFrame.opcode === OPCODES.CLOSE) {
           if (payload.length === 1) {
-            this.buffer = Buffer.alloc(0);
-            this.state = 0;
-            this.currentFrame = null;
+            this._resetParser();
             const err = new Error('WebSocket close frame payload cannot be 1 byte (must be 0 or >= 2 bytes)');
             err.code = 1002;
             throw err;
@@ -353,7 +417,6 @@ class FrameParser {
           payload
         });
 
-        this.buffer = this.buffer.subarray(totalNeeded);
         this.currentFrame = null;
         this.state = 0;
         this.headerSize = 0;
@@ -386,8 +449,46 @@ class WebSocketConnection extends EventEmitter {
     this._fragments = [];
     this._fragmentOpcode = 0;
     this._fragmentedBytes = 0;
+    this._closeTimer = null;
+    this._pingTimer = null;
+    this._pongTimer = null;
+    this._pingIntervalMs = options.pingIntervalMs || 0;
+    this._pongTimeoutMs = options.pongTimeoutMs || 10000;
 
     this._setupSocket();
+    this._startIdleHeartbeat();
+  }
+
+  _startIdleHeartbeat() {
+    if (!this._pingIntervalMs || this._pingIntervalMs <= 0) return;
+    this._pingTimer = setInterval(() => {
+      if (this.readyState !== 1 || this.closed || this.socket.destroyed) return;
+      this.ping(Buffer.from('hb'));
+      if (this._pongTimer) clearTimeout(this._pongTimer);
+      this._pongTimer = setTimeout(() => {
+        if (this.readyState === 1 && !this.closed) {
+          this._fail(new Error('WebSocket idle pong timeout'));
+          this.close(1001, 'Idle pong timeout');
+        }
+      }, this._pongTimeoutMs);
+      if (typeof this._pongTimer.unref === 'function') this._pongTimer.unref();
+    }, this._pingIntervalMs);
+    if (typeof this._pingTimer.unref === 'function') this._pingTimer.unref();
+  }
+
+  _clearTimers() {
+    if (this._closeTimer) {
+      clearTimeout(this._closeTimer);
+      this._closeTimer = null;
+    }
+    if (this._pingTimer) {
+      clearInterval(this._pingTimer);
+      this._pingTimer = null;
+    }
+    if (this._pongTimer) {
+      clearTimeout(this._pongTimer);
+      this._pongTimer = null;
+    }
   }
 
   _fail(err) {
@@ -493,6 +594,10 @@ class WebSocketConnection extends EventEmitter {
     }
 
     if (frame.opcode === OPCODES.PONG) {
+      if (this._pongTimer) {
+        clearTimeout(this._pongTimer);
+        this._pongTimer = null;
+      }
       this.emit('pong', frame.payload);
       return;
     }
@@ -566,6 +671,13 @@ class WebSocketConnection extends EventEmitter {
 
   _emitMessage(opcode, payload) {
     if (opcode === OPCODES.TEXT) {
+      if (!isValidUTF8(payload)) {
+        const err = new Error('Invalid UTF-8 in WebSocket text frame');
+        err.code = 1007;
+        this._fail(err);
+        this.close(1007, 'Invalid UTF-8');
+        return;
+      }
       this.emit('message', payload.toString('utf8'), false);
     } else if (opcode === OPCODES.BINARY) {
       this.emit('message', payload, true);
@@ -634,10 +746,7 @@ class WebSocketConnection extends EventEmitter {
     if (validCode < 1000 || validCode > 4999 || (validCode >= 1004 && validCode <= 1006) || (validCode >= 1014 && validCode <= 2999)) {
       validCode = 1002;
     }
-    let reasonBuf = Buffer.from(String(reason), 'utf8');
-    if (reasonBuf.length > 123) {
-      reasonBuf = reasonBuf.subarray(0, 123);
-    }
+    let reasonBuf = truncateUtf8(Buffer.from(String(reason), 'utf8'), 123);
     const payload = Buffer.allocUnsafe(2 + reasonBuf.length);
     payload.writeUInt16BE(validCode, 0);
     reasonBuf.copy(payload, 2);
@@ -657,18 +766,29 @@ class WebSocketConnection extends EventEmitter {
   close(code = 1000, reason = '') {
     if (this.readyState >= 2) return;
     this.readyState = 2; // CLOSING
+    this._clearTimers();
     this._sendCloseFrame(code, reason);
     this.readyState = 3; // CLOSED
     this.closed = true;
-    setTimeout(() => {
-      if (!this.socket.destroyed) {
+    try {
+      if (this.socket && !this.socket.destroyed && typeof this.socket.end === 'function') {
+        this.socket.end();
+      }
+    } catch {}
+    this._closeTimer = setTimeout(() => {
+      this._closeTimer = null;
+      if (this.socket && !this.socket.destroyed) {
         this.socket.destroy();
       }
-    }, 200).unref();
+    }, 200);
+    if (typeof this._closeTimer.unref === 'function') {
+      this._closeTimer.unref();
+    }
     this.emit('close', code, reason);
   }
 
   _onSocketClosed(hadError) {
+    this._clearTimers();
     if (this.readyState !== 3) {
       this.readyState = 3;
       this.closed = true;
@@ -688,12 +808,16 @@ class WebSocketServer extends EventEmitter {
    * @param {number} [options.port]
    * @param {string} [options.host]
    * @param {string} [options.path] WebSocket path prefix to accept (e.g. '/sea')
+   * @param {Array<string>|Set<string>|Function} [options.allowedOrigins] CSWSH origin allowlist
+   * @param {boolean} [options.requireOrigin=false] Require Origin header on upgrade
    */
   constructor(options = {}) {
     super();
     this.options = options;
     this.server = options.server || null;
     this.path = options.path || null;
+    this.allowedOrigins = options.allowedOrigins || null;
+    this.requireOrigin = Boolean(options.requireOrigin);
     this.clients = new Set();
     this._isOwnedServer = false;
 
@@ -702,8 +826,45 @@ class WebSocketServer extends EventEmitter {
     }
   }
 
+  _isOriginAllowed(req) {
+    const origin = req.headers['origin'];
+    if (!origin) {
+      return !this.requireOrigin;
+    }
+    if (typeof this.allowedOrigins === 'function') {
+      return Boolean(this.allowedOrigins(origin, req));
+    }
+    if (this.allowedOrigins instanceof Set) {
+      return this.allowedOrigins.has(origin) || this.allowedOrigins.has(origin.toLowerCase());
+    }
+    if (Array.isArray(this.allowedOrigins)) {
+      const lower = origin.toLowerCase();
+      return this.allowedOrigins.some((o) => String(o).toLowerCase() === lower);
+    }
+    // Default CSWSH guard when browser Origin header is present: allow only same-host or loopback origins
+    try {
+      const parsedOrigin = new URL(origin);
+      const hostname = parsedOrigin.hostname.toLowerCase();
+      if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]' || hostname === '::1') {
+        return true;
+      }
+      if (req.headers['host'] && parsedOrigin.host.toLowerCase() === String(req.headers['host']).toLowerCase()) {
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
   _bindUpgrade(server) {
     this._onUpgrade = (req, socket, head) => {
+      if (req.method !== 'GET') {
+        socket.write('HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+
       let reqPath;
       try {
         reqPath = new URL(req.url, 'http://localhost').pathname;
@@ -722,14 +883,47 @@ class WebSocketServer extends EventEmitter {
         }
       }
 
+      if (!this._isOriginAllowed(req)) {
+        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+
       const upgradeHeader = req.headers['upgrade'];
       if (!upgradeHeader || upgradeHeader.toLowerCase() !== 'websocket') {
+        socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+
+      const connectionHeader = req.headers['connection'];
+      const connectionTokens = String(connectionHeader || '')
+        .toLowerCase()
+        .split(',')
+        .map((t) => t.trim());
+      if (!connectionTokens.includes('upgrade')) {
+        socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+
+      const wsVersion = req.headers['sec-websocket-version'];
+      if (wsVersion !== '13') {
+        socket.write('HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\nConnection: close\r\n\r\n');
         socket.destroy();
         return;
       }
 
       const key = req.headers['sec-websocket-key'];
-      if (!key) {
+      let keyValid = false;
+      if (typeof key === 'string') {
+        const trimmedKey = key.trim();
+        if (/^[A-Za-z0-9+/]{22}==$/.test(trimmedKey)) {
+          keyValid = Buffer.from(trimmedKey, 'base64').length === 16;
+        }
+      }
+      if (!keyValid) {
+        socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
         socket.destroy();
         return;
       }
@@ -737,7 +931,7 @@ class WebSocketServer extends EventEmitter {
       // Compute Sec-WebSocket-Accept
       const acceptValue = crypto
         .createHash('sha1')
-        .update(key + WS_GUID)
+        .update(key.trim() + WS_GUID)
         .digest('base64');
 
       const headers = [
@@ -747,6 +941,9 @@ class WebSocketServer extends EventEmitter {
         `Sec-WebSocket-Accept: ${acceptValue}`
       ];
 
+      if (typeof socket.setNoDelay === 'function') {
+        socket.setNoDelay(true);
+      }
       socket.write(headers.join('\r\n') + '\r\n\r\n');
 
       const ws = new WebSocketConnection(socket, true, this.options);
@@ -800,6 +997,9 @@ class WebSocketServer extends EventEmitter {
 
       if (this._isOwnedServer && this.server) {
         this.server.close(() => resolve());
+        if (typeof this.server.closeAllConnections === 'function') {
+          this.server.closeAllConnections();
+        }
       } else {
         if (this.server && this._onUpgrade) {
           this.server.removeListener('upgrade', this._onUpgrade);
@@ -827,8 +1027,21 @@ class WebSocketClient extends EventEmitter {
     this.options = options;
     this.readyState = 0; // 0: CONNECTING, 1: OPEN, 2: CLOSING, 3: CLOSED
     this._connection = null;
+    this._req = null;
 
     this._connect();
+  }
+
+  _fail(err) {
+    this.readyState = 3;
+    if (this._req && !this._req.destroyed) {
+      try {
+        this._req.destroy();
+      } catch {}
+    }
+    if (this.listenerCount('error') > 0) {
+      this.emit('error', err);
+    }
   }
 
   _connect() {
@@ -895,7 +1108,7 @@ class WebSocketClient extends EventEmitter {
       if (accept !== expectedAccept) {
         const err = new Error('Invalid Sec-WebSocket-Accept header from server');
         socket.destroy();
-        this.emit('error', err);
+        this._fail(err);
         return;
       }
 
