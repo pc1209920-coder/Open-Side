@@ -126,7 +126,8 @@ function makeSignedShardClaim(worker, requesterId, taskCode, inputData, options 
   const sandbox = new StandbySandbox();
   const [shard] = router.createTaskPartitions(taskCode, inputData, Math.max(1, inputData.length));
   const execRes = sandbox.executeIsolatedShard(shard);
-  const proofOfCompute = worker.signProofOfCompute(shard.shardId, execRes.output, options.hmacSecret);
+  const hmacSecret = options.hmacSecret !== undefined ? options.hmacSecret : crypto.randomBytes(32);
+  const proofOfCompute = worker.signProofOfCompute(shard.shardId, execRes.output, hmacSecret);
   const executionTimeMs = options.executionTimeMs !== undefined ? options.executionTimeMs : Math.max(1, execRes.executionTimeMs || 1);
   const inputSize = options.inputSize !== undefined ? options.inputSize : inputData.length;
 
@@ -144,7 +145,7 @@ function makeSignedShardClaim(worker, requesterId, taskCode, inputData, options 
         ...(options.complexityFactor !== undefined ? { complexityFactor: options.complexityFactor } : {})
       },
       workerPublicKey: worker.publicKey,
-      ...(options.hmacSecret !== undefined ? { hmacSecret: options.hmacSecret } : {}),
+      hmacSecret,
       ...(options.attestationNonce !== undefined ? { attestationNonce: options.attestationNonce } : {})
     }
   };
@@ -586,7 +587,7 @@ describe('Milestone 6 (F30): Anti-Replay Double-Spend Prevention & PoC Verificat
 
     const invalidCases = [
       { label: 'bit-flipped signature', override: { proofOfCompute: flipLastHexByte(params.proofOfCompute) } },
-      { label: 'wrong worker signer (rogue)', override: { proofOfCompute: rogue.signProofOfCompute(shard.shardId, params.resultData) } },
+      { label: 'wrong worker signer (rogue)', override: { proofOfCompute: rogue.signProofOfCompute(shard.shardId, params.resultData, crypto.randomBytes(32)) } },
       { label: 'tampered resultData (T2.F30.03)', override: { resultData: 31 } },
       { label: 'tampered shardId (T2.F30.04)', override: { shardId: `${shard.shardId.slice(0, -1)}0` } },
       { label: 'wrong explicit hmacSecret (must not fall back to publicKey)', override: { hmacSecret: 'wrong-secret-key' } },
@@ -615,12 +616,14 @@ describe('Milestone 6 (F30): Anti-Replay Double-Spend Prevention & PoC Verificat
     }
 
     // Self-settlement fail-closed by default
-    const selfSig = requester.signProofOfCompute(shard.shardId, params.resultData);
+    const selfSecret = crypto.randomBytes(32);
+    const selfSig = requester.signProofOfCompute(shard.shardId, params.resultData, selfSecret);
     assert.throws(
       () => ledger.verifyAndSettle({
         ...params,
         workerId: requester.nodeId,
         workerPublicKey: requester.publicKey,
+        hmacSecret: selfSecret,
         proofOfCompute: selfSig
       }),
       /Self-settlement/i
@@ -629,6 +632,7 @@ describe('Milestone 6 (F30): Anti-Replay Double-Spend Prevention & PoC Verificat
       ...params,
       workerId: requester.nodeId,
       workerPublicKey: requester.publicKey,
+      hmacSecret: selfSecret,
       proofOfCompute: selfSig,
       throwOnError: false
     });
@@ -734,7 +738,7 @@ describe('Milestone 6 (F30): Anti-Replay Double-Spend Prevention & PoC Verificat
 
     // 3. Prototype pollution in resultData does not pollute ledger prototypes
     const pollutionResult = JSON.parse('{"__proto__":{"polluted":true},"value":42}');
-    const cleanProof = worker.signProofOfCompute(shard.shardId, pollutionResult);
+    const cleanProof = worker.signProofOfCompute(shard.shardId, pollutionResult, params.hmacSecret);
     const pollClaim = {
       ...params,
       resultData: pollutionResult,
@@ -911,7 +915,7 @@ describe('Milestone 6 (F31): Fail-Closed Balance Enforcement, Conservation & Aud
         ...params,
         workerId: 'whale-worker',
         workerPublicKey: whaleCrypto.publicKey,
-        proofOfCompute: whaleCrypto.signProofOfCompute(params.shardId, params.resultData)
+        proofOfCompute: whaleCrypto.signProofOfCompute(params.shardId, params.resultData, params.hmacSecret)
       }),
       CreditOverflowError
     );
@@ -1546,12 +1550,13 @@ describe('Milestone 6 (F32): Unified Single Compute Sea E2E & Decision-Taking', 
         standbyReady: true,
         latencyMs: 20,
         capacityScore: 150,
-        executor: async ({ shard }) => {
+        executor: async ({ shard, sessionKey }) => {
           const out = healthySandbox.executeIsolatedShard(shard);
           return {
             output: out.output,
             executionTimeMs: out.executionTimeMs,
-            proofOfCompute: healthyWorker.signProofOfCompute(shard.shardId, out.output)
+            proofOfCompute: healthyWorker.signProofOfCompute(shard.shardId, out.output, sessionKey),
+            hmacSecret: sessionKey
           };
         }
       });

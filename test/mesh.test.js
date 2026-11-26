@@ -62,7 +62,7 @@ describe('Milestone 1 (R1): Baseline Integrity & 5 Core Protocol Invariants', ()
     assert.strictEqual(execResult.output, 3, 'Sandbox math computation must equal 3');
 
     // 5. Proof-of-Compute Signature Test
-    const proof = nodeB.signProofOfCompute(tasks[0].shardId, execResult.output);
+    const proof = nodeB.signProofOfCompute(tasks[0].shardId, execResult.output, keyB);
     assert.strictEqual(typeof proof, 'string', 'Proof must be an HMAC string');
     assert.strictEqual(proof.length, 64, 'SHA-256 HMAC must be 64 characters hex');
   });
@@ -113,7 +113,7 @@ describe('Milestone 1 (R1): Baseline Integrity & 5 Core Protocol Invariants', ()
       const dec = b.decryptShard(a.encryptShard(shards[0], kA), kB);
       const res = sandbox.executeIsolatedShard(dec);
       assert.strictEqual(res.output, 3);
-      assert.strictEqual(b.signProofOfCompute(shards[0].shardId, res.output).length, 64);
+      assert.strictEqual(b.signProofOfCompute(shards[0].shardId, res.output, kB).length, 64);
     });
     await Promise.all(runs);
   });
@@ -413,34 +413,39 @@ describe('Milestone 2 (R3): Ultra Cryptographic Engine & Anti-Replay Wire Protoc
   test('F09 & F10: Deterministic HMAC-SHA256 PoC attestation and constant-time verification', () => {
     const worker = new MeshCryptoEngine();
     const verifier = new MeshCryptoEngine();
+    const sharedSecret = worker.deriveSessionKey(verifier.publicKey);
+    const verifierSecret = verifier.deriveSessionKey(worker.publicKey);
 
-    const sig1 = worker.signProofOfCompute('shard-101', { sum: 42 });
-    const sig2 = worker.signProofOfCompute('shard-101', { sum: 42 });
+    const sig1 = worker.signProofOfCompute('shard-101', { sum: 42 }, sharedSecret);
+    const sig2 = worker.signProofOfCompute('shard-101', { sum: 42 }, sharedSecret);
     assert.strictEqual(sig1.length, 64);
     assert.strictEqual(sig1, sig2);
-    assert.notStrictEqual(sig1, worker.signProofOfCompute('shard-102', { sum: 42 }));
-    assert.notStrictEqual(sig1, worker.signProofOfCompute('shard-101', { sum: 43 }));
+    assert.notStrictEqual(sig1, worker.signProofOfCompute('shard-102', { sum: 42 }, sharedSecret));
+    assert.notStrictEqual(sig1, worker.signProofOfCompute('shard-101', { sum: 43 }, sharedSecret));
 
-    assert.strictEqual(verifier.verifyProofOfCompute('shard-101', { sum: 42 }, sig1, worker.publicKey), true);
-    assert.strictEqual(verifier.verifyProofOfCompute('shard-101', { sum: 42 }, sig1.toUpperCase(), worker.publicKey), true);
-    assert.strictEqual(verifier.verifyProofOfCompute('shard-101', { sum: 42 }, Buffer.from(sig1, 'hex'), worker.publicKey), true);
+    assert.strictEqual(verifier.verifyProofOfCompute('shard-101', { sum: 42 }, sig1, verifierSecret), true);
+    assert.strictEqual(verifier.verifyProofOfCompute('shard-101', { sum: 42 }, sig1.toUpperCase(), verifierSecret), true);
+    assert.strictEqual(verifier.verifyProofOfCompute('shard-101', { sum: 42 }, Buffer.from(sig1, 'hex'), verifierSecret), true);
 
-    assert.strictEqual(verifier.verifyProofOfCompute('shard-101', { sum: 43 }, sig1, worker.publicKey), false);
-    assert.strictEqual(verifier.verifyProofOfCompute('shard-101', { sum: 42 }, `  ${sig1}  `, worker.publicKey), false);
-    assert.strictEqual(verifier.verifyProofOfCompute('shard-101', { sum: 42 }, 'short-sig', worker.publicKey), false);
-    assert.strictEqual(verifier.verifyProofOfCompute('shard-101', { sum: 42 }, 'g'.repeat(64), worker.publicKey), false);
+    assert.strictEqual(verifier.verifyProofOfCompute('shard-101', { sum: 43 }, sig1, verifierSecret), false);
+    assert.strictEqual(verifier.verifyProofOfCompute('shard-101', { sum: 42 }, `  ${sig1}  `, verifierSecret), false);
+    assert.strictEqual(verifier.verifyProofOfCompute('shard-101', { sum: 42 }, 'short-sig', verifierSecret), false);
+    assert.strictEqual(verifier.verifyProofOfCompute('shard-101', { sum: 42 }, 'g'.repeat(64), verifierSecret), false);
     assert.strictEqual(verifier.verifyProofOfCompute('shard-101', { sum: 42 }, sig1, Buffer.alloc(0)), false);
+    // Reject publicKey as HMAC secret fail-closed
+    assert.throws(() => worker.signProofOfCompute('shard-101', { sum: 42 }, worker.publicKey), Error);
+    assert.strictEqual(verifier.verifyProofOfCompute('shard-101', { sum: 42 }, sig1, worker.publicKey), false);
 
     // Circular object throws cleanly instead of hanging
     const circular = {};
     circular.self = circular;
-    assert.throws(() => worker.signProofOfCompute('shard-circ', circular), TypeError);
+    assert.throws(() => worker.signProofOfCompute('shard-circ', circular, sharedSecret), TypeError);
 
     // Null & 100k dataset
-    const nullSig = worker.signProofOfCompute('shard-null', null);
-    assert.strictEqual(verifier.verifyProofOfCompute('shard-null', null, nullSig, worker.publicKey), true);
+    const nullSig = worker.signProofOfCompute('shard-null', null, sharedSecret);
+    assert.strictEqual(verifier.verifyProofOfCompute('shard-null', null, nullSig, verifierSecret), true);
     const bigArr = Array.from({ length: 100000 }, (_, i) => i);
-    const bigSig = worker.signProofOfCompute('shard-big', bigArr);
+    const bigSig = worker.signProofOfCompute('shard-big', bigArr, sharedSecret);
     assert.strictEqual(bigSig.length, 64);
   });
 });

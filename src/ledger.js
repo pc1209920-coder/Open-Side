@@ -1,11 +1,13 @@
 const crypto = require('node:crypto');
 const EventEmitter = require('node:events');
+const { canonicalJson, safeJsonStringify } = require('./crypto');
 
 const MICRO_SCALE = 1_000_000;
 const MICRO_SCALE_BIGINT = 1_000_000n;
 const MAX_SAFE_CREDITS_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 const MAX_SAFE_CREDITS_MICRO = MAX_SAFE_CREDITS_BIGINT * MICRO_SCALE_BIGINT;
 const GENESIS_HASH = '0'.repeat(64);
+const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
 
 const DEFAULT_BASE_RATE_PER_MS = 0.1;
 const DEFAULT_BYTE_WEIGHT = 0.05;
@@ -13,6 +15,9 @@ const DEFAULT_MIN_COST = 1;
 const DEFAULT_MAX_EXECUTION_MS = 1500;
 const DEFAULT_MAX_INPUT_SIZE = 10_000_000;
 const DEFAULT_MAX_COMPLEXITY_FACTOR = 100;
+const DEFAULT_MAX_REPLAY_ENTRIES = 100_000;
+const DEFAULT_MAX_NONCES_PER_WORKER = 10_000;
+const DEFAULT_MAX_TRACKED_WORKERS = 10_000;
 
 class DoubleSpendAttemptError extends Error {
   constructor(message) {
@@ -48,7 +53,7 @@ class CreditOverflowError extends RangeError {
 
 /**
  * Converts a non-negative finite number of credits into integer BigInt micro-credits
- * (scale = 1e6) without intermediate floating-point overflow near MAX_SAFE_INTEGER.
+ * (scale = 1e6) via exact decimal expansion without `amount - whole` IEEE-754 precision loss.
  * @param {number} amount
  * @param {string} [label='amount']
  * @returns {bigint}
@@ -70,10 +75,49 @@ function toMicroCredits(amount, label = 'amount') {
     throw new CreditOverflowError(`Invalid ${label}: exceeds Number.MAX_SAFE_INTEGER`);
   }
 
-  const whole = Math.trunc(amount);
-  const frac = amount - whole;
-  const fracMicro = Math.round(frac * MICRO_SCALE);
-  const totalMicro = BigInt(whole) * MICRO_SCALE_BIGINT + BigInt(fracMicro);
+  const rawStr = amount.toString();
+  let mantissa;
+  let exponent = 0;
+  const eIdx = rawStr.search(/[eE]/);
+  if (eIdx !== -1) {
+    mantissa = rawStr.slice(0, eIdx);
+    exponent = parseInt(rawStr.slice(eIdx + 1), 10);
+  } else {
+    mantissa = rawStr;
+  }
+
+  const dotIdx = mantissa.indexOf('.');
+  const intDigits = dotIdx === -1 ? mantissa : mantissa.slice(0, dotIdx);
+  const fracDigits = dotIdx === -1 ? '' : mantissa.slice(dotIdx + 1);
+  const allDigits = (intDigits + fracDigits).replace(/^0+/, '') || '0';
+  const decimalPos = intDigits.length + exponent; // number of digits before decimal point
+
+  let wholeStr;
+  let fracStr;
+  if (decimalPos <= 0) {
+    wholeStr = '0';
+    fracStr = '0'.repeat(-decimalPos) + (dotIdx === -1 ? mantissa : intDigits + fracDigits);
+  } else {
+    const rawCombined = dotIdx === -1 ? mantissa : intDigits + fracDigits;
+    if (decimalPos >= rawCombined.length) {
+      wholeStr = rawCombined + '0'.repeat(decimalPos - rawCombined.length);
+      fracStr = '';
+    } else {
+      wholeStr = rawCombined.slice(0, decimalPos);
+      fracStr = rawCombined.slice(decimalPos);
+    }
+  }
+
+  // Handle leading zeros if exponent shifted
+  if (allDigits === '0') {
+    return 0n;
+  }
+
+  const paddedFrac = (fracStr + '0000000').slice(0, 7);
+  const microPart = BigInt(paddedFrac.slice(0, 6));
+  const roundUp = paddedFrac[6] >= '5' ? 1n : 0n;
+  const totalMicro = BigInt(wholeStr || '0') * MICRO_SCALE_BIGINT + microPart + roundUp;
+
   if (totalMicro > MAX_SAFE_CREDITS_MICRO) {
     throw new CreditOverflowError(`Invalid ${label}: exceeds Number.MAX_SAFE_INTEGER`);
   }
@@ -117,39 +161,6 @@ function encodeCompositeKey(...parts) {
 }
 
 /**
- * Deterministic JSON serializer that converts BigInt values to decimal strings
- * while remaining byte-identical to JSON.stringify for all standard JSON types.
- * @param {unknown} value
- * @returns {string|undefined}
- */
-function canonicalJson(obj) {
-  if (obj === undefined) return undefined;
-  if (obj === null || typeof obj !== 'object') {
-    if (typeof obj === 'bigint') return `${obj.toString()}n`;
-    if (typeof obj === 'number' && (!Number.isFinite(obj) || Number.isNaN(obj))) {
-      throw new TypeError('Cannot serialize non-finite numbers in canonical JSON');
-    }
-    return JSON.stringify(obj);
-  }
-  if (Array.isArray(obj)) {
-    return '[' + obj.map(item => {
-      const res = canonicalJson(item);
-      return res === undefined ? 'null' : res;
-    }).join(',') + ']';
-  }
-  const keys = Object.keys(obj).filter(k => obj[k] !== undefined).sort();
-  return '{' + keys.map(k => JSON.stringify(k) + ':' + canonicalJson(obj[k])).join(',') + '}';
-}
-
-function safeJsonStringify(value) {
-  try {
-    return canonicalJson(value);
-  } catch {
-    return JSON.stringify(value, (_key, v) => (typeof v === 'bigint' ? v.toString() : v));
-  }
-}
-
-/**
  * Clones own enumerable properties while stripping `__proto__` without invoking
  * Object.prototype.__proto__ setters.
  * @param {object} obj
@@ -158,7 +169,7 @@ function safeJsonStringify(value) {
 function clonePlainObjectSafe(obj) {
   const cloned = {};
   for (const key of Object.keys(obj)) {
-    if (key === '__proto__') {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
       continue;
     }
     Object.defineProperty(cloned, key, {
@@ -169,6 +180,19 @@ function clonePlainObjectSafe(obj) {
     });
   }
   return cloned;
+}
+
+function addBoundedSetEntry(set, key, maxEntries) {
+  if (set.has(key)) {
+    set.delete(key);
+  } else {
+    while (set.size >= maxEntries) {
+      const oldest = set.values().next().value;
+      if (oldest === undefined) break;
+      set.delete(oldest);
+    }
+  }
+  set.add(key);
 }
 
 const AUDIT_BODY_KEYS = [
@@ -236,14 +260,95 @@ function parsePersistedMicro(raw, label) {
   return value;
 }
 
+function isPublicKeyLikeHmacSecret(secret, workerPublicKey = null) {
+  if (secret === undefined || secret === null) return true;
+  if (Buffer.isBuffer(secret)) {
+    if (secret.length === 0) return true;
+    if (secret.length === 65 && secret[0] === 0x04) return true;
+    if (typeof workerPublicKey === 'string' && /^[0-9a-fA-F]+$/.test(workerPublicKey)) {
+      if (secret.equals(Buffer.from(workerPublicKey, 'hex'))) return true;
+    } else if (Buffer.isBuffer(workerPublicKey) && secret.equals(workerPublicKey)) {
+      return true;
+    }
+    return false;
+  }
+  if (typeof secret === 'string') {
+    if (secret.trim().length === 0) return true;
+    if (/^04[0-9a-fA-F]{128}$/.test(secret)) return true;
+    if (secret.startsWith('-----BEGIN PUBLIC KEY')) return true;
+    if (/^302a300506032b65(6e|70)032100[0-9a-fA-F]{64}$/i.test(secret)) return true;
+    if (typeof workerPublicKey === 'string' && secret.toLowerCase() === workerPublicKey.toLowerCase()) return true;
+    return false;
+  }
+  return true;
+}
+
+function parseEd25519KeyObject(keyInput) {
+  if (!keyInput) {
+    throw new TypeError('Missing Ed25519 public key');
+  }
+  if (typeof keyInput === 'object' && typeof keyInput.export === 'function' && keyInput.type === 'public') {
+    if (keyInput.asymmetricKeyType !== 'ed25519') {
+      throw new TypeError('Invalid key type: expected ed25519');
+    }
+    return keyInput;
+  }
+  if (typeof keyInput === 'string') {
+    if (keyInput.startsWith('-----BEGIN')) {
+      const obj = crypto.createPublicKey(keyInput);
+      if (obj.asymmetricKeyType !== 'ed25519') throw new TypeError('Invalid key type: expected ed25519');
+      return obj;
+    }
+    if (!/^[0-9a-fA-F]+$/.test(keyInput) || keyInput.length % 2 !== 0) {
+      throw new TypeError('Invalid Ed25519 hex public key');
+    }
+    return parseEd25519KeyObject(Buffer.from(keyInput, 'hex'));
+  }
+  if (Buffer.isBuffer(keyInput)) {
+    if (keyInput.length === 32) {
+      return crypto.createPublicKey({
+        key: Buffer.concat([ED25519_SPKI_PREFIX, keyInput]),
+        format: 'der',
+        type: 'spki'
+      });
+    }
+    const obj = crypto.createPublicKey({ key: keyInput, format: 'der', type: 'spki' });
+    if (obj.asymmetricKeyType !== 'ed25519') throw new TypeError('Invalid key type: expected ed25519');
+    return obj;
+  }
+  throw new TypeError('Invalid Ed25519 public key format');
+}
+
+function buildExportedStateBody(snapshot) {
+  return {
+    baseRatePerMs: snapshot.baseRatePerMs,
+    byteWeight: snapshot.byteWeight,
+    minCost: snapshot.minCost,
+    maxExecutionMs: snapshot.maxExecutionMs,
+    maxInputSize: snapshot.maxInputSize,
+    maxComplexityFactor: snapshot.maxComplexityFactor,
+    allowSelfSettle: snapshot.allowSelfSettle,
+    privacyMode: snapshot.privacyMode,
+    accounts: snapshot.accounts,
+    escrows: snapshot.escrows,
+    settledAttestations: snapshot.settledAttestations,
+    settledShardProofs: snapshot.settledShardProofs,
+    usedNonces: snapshot.usedNonces,
+    auditLog: snapshot.auditLog
+  };
+}
+
 /**
- * Verifies an HMAC-SHA256 Proof-of-Compute signature in constant time,
- * matching MeshCryptoEngine's `${shardId}:${JSON.stringify(resultData)}` payload format
- * (with deterministic BigInt-safe serialization).
+ * Verifies a Proof-of-Compute signature (Ed25519 asymmetric metric-bound attestation OR
+ * explicit-secret HMAC-SHA256).
+ * - Ed25519 (64B / 128-hex): ALWAYS requires full metric binding (shardId, resultHash,
+ *   workerId, requesterId, executionTimeMs, inputSize, complexityFactor) — NO metric-less fallback.
+ * - HMAC-SHA256 (32B / 64-hex): ALWAYS requires an explicit symmetric secret (never publicKey).
  * @param {string} shardId
  * @param {unknown} resultData
  * @param {string|Buffer} signature
- * @param {string|Buffer} secret
+ * @param {string|Buffer|crypto.KeyObject} secret
+ * @param {object|null} [extraParams]
  * @returns {boolean}
  */
 function verifyHmacProof(shardId, resultData, signature, secret, extraParams = null) {
@@ -254,7 +359,7 @@ function verifyHmacProof(shardId, resultData, signature, secret, extraParams = n
     return false;
   }
 
-  // Check for 64-byte Ed25519 signature
+  // 1. Ed25519 signature path (64-byte / 128-char hex)
   let isEd25519 = false;
   if (typeof signature === 'string' && signature.length === 128 && /^[0-9a-fA-F]{128}$/.test(signature)) {
     isEd25519 = true;
@@ -262,64 +367,56 @@ function verifyHmacProof(shardId, resultData, signature, secret, extraParams = n
     isEd25519 = true;
   }
 
-  if (isEd25519 && secret) {
+  if (isEd25519) {
+    if (!secret || !extraParams || typeof extraParams !== 'object' || !extraParams.executionMetrics) {
+      return false;
+    }
     try {
       const resultHash = crypto.createHash('sha256').update(canonicalJson(resultData)).digest('hex');
       const sigBuf = Buffer.isBuffer(signature) ? signature : Buffer.from(signature, 'hex');
+      const pubKeyObj = parseEd25519KeyObject(secret);
 
-      let pubKeyObj = secret;
-      if (typeof secret === 'string') {
-        if (secret.startsWith('-----BEGIN')) {
-          pubKeyObj = crypto.createPublicKey(secret);
-        } else {
-          const der = Buffer.from(secret, 'hex');
-          pubKeyObj = crypto.createPublicKey({ key: der, format: 'der', type: 'spki' });
-        }
-      } else if (Buffer.isBuffer(secret)) {
-        if (secret.length === 32) {
-          pubKeyObj = crypto.createPublicKey({ key: secret, format: 'raw', type: 'ed25519' });
-        } else {
-          pubKeyObj = crypto.createPublicKey({ key: secret, format: 'der', type: 'spki' });
-        }
+      const metrics = extraParams.executionMetrics;
+      const fullPayload = {
+        shardId,
+        resultHash,
+        workerId: extraParams.workerId,
+        requesterId: extraParams.requesterId,
+        executionTimeMs: metrics.executionTimeMs,
+        inputSize: metrics.inputSize,
+        complexityFactor: metrics.complexityFactor !== undefined ? metrics.complexityFactor : 1
+      };
+      if (!fullPayload.workerId || !fullPayload.requesterId) {
+        return false;
       }
-
-      // 1. Try full metric-bound payload if extraParams supplied
-      if (extraParams && typeof extraParams === 'object') {
-        const fullPayload = {
+      const fullCanonicalBytes = Buffer.from(canonicalJson(fullPayload), 'utf8');
+      if (crypto.verify(null, fullCanonicalBytes, pubKeyObj, sigBuf)) {
+        return true;
+      }
+      // Also accept explicit undefined-complexity payload when caller omitted complexityFactor when signing
+      if (metrics.complexityFactor === undefined) {
+        const omitComplexityPayload = {
           shardId,
           resultHash,
           workerId: extraParams.workerId,
           requesterId: extraParams.requesterId,
-          executionTimeMs: extraParams.executionMetrics ? extraParams.executionMetrics.executionTimeMs : undefined,
-          inputSize: extraParams.executionMetrics ? extraParams.executionMetrics.inputSize : undefined,
-          complexityFactor: extraParams.executionMetrics && extraParams.executionMetrics.complexityFactor !== undefined
-            ? extraParams.executionMetrics.complexityFactor
-            : undefined
+          executionTimeMs: metrics.executionTimeMs,
+          inputSize: metrics.inputSize
         };
-        const fullCanonicalBytes = Buffer.from(canonicalJson(fullPayload), 'utf8');
-        if (crypto.verify(null, fullCanonicalBytes, pubKeyObj, sigBuf)) {
+        const altBytes = Buffer.from(canonicalJson(omitComplexityPayload), 'utf8');
+        if (crypto.verify(null, altBytes, pubKeyObj, sigBuf)) {
           return true;
         }
       }
-
-      // 2. Standard { shardId, resultHash } payload
-      const standardPayload = { shardId, resultHash };
-      const canonicalBytes = Buffer.from(canonicalJson(standardPayload), 'utf8');
-      if (crypto.verify(null, canonicalBytes, pubKeyObj, sigBuf)) {
-        return true;
-      }
+      return false;
     } catch {
-      // Fall through to HMAC check
+      return false;
     }
   }
 
-  if (
-    secret === undefined ||
-    secret === null ||
-    (Buffer.isBuffer(secret) && secret.length === 0) ||
-    (typeof secret === 'string' && secret.length === 0) ||
-    (!Buffer.isBuffer(secret) && typeof secret !== 'string')
-  ) {
+  // 2. HMAC-SHA256 path (32-byte / 64-char hex) — reject missing, empty, or public-key secrets
+  const workerPublicKey = extraParams && extraParams.workerPublicKey ? extraParams.workerPublicKey : null;
+  if (isPublicKeyLikeHmacSecret(secret, workerPublicKey)) {
     return false;
   }
 
@@ -347,6 +444,35 @@ function verifyHmacProof(shardId, resultData, signature, secret, extraParams = n
 
   try {
     const key = Buffer.isBuffer(secret) ? secret : String(secret);
+
+    // First check full metric-bound HMAC (open-side:v1:poc-hmac)
+    if (extraParams && typeof extraParams === 'object' && extraParams.executionMetrics) {
+      const metrics = extraParams.executionMetrics;
+      const resultHash = crypto.createHash('sha256').update(serializedResult).digest('hex');
+      const fullPayload = {
+        domain: 'open-side:v1:poc-hmac',
+        shardId,
+        resultHash,
+        workerId: extraParams.workerId,
+        requesterId: extraParams.requesterId,
+        executionTimeMs: metrics.executionTimeMs,
+        inputSize: metrics.inputSize,
+        complexityFactor: metrics.complexityFactor !== undefined ? metrics.complexityFactor : 1
+      };
+      const expectedBoundBuf = crypto
+        .createHmac('sha256', key)
+        .update(canonicalJson(fullPayload))
+        .digest();
+      if (expectedBoundBuf.length === 32 && crypto.timingSafeEqual(sigBuf, expectedBoundBuf)) {
+        return true;
+      }
+    }
+
+    if (extraParams && extraParams.requireMetricBoundProof === true) {
+      return false;
+    }
+
+    // Session-secret 3-arg HMAC fallback (for pairwise session keys when caller did not supply metric binding)
     const expectedBuf = crypto
       .createHmac('sha256', key)
       .update(`${shardId}:${serializedResult}`)
@@ -361,7 +487,7 @@ function verifyHmacProof(shardId, resultData, signature, secret, extraParams = n
 }
 
 /**
- * Normalizes a Proof-of-Compute signature to lowercase 64-char hex or returns null if malformed.
+ * Normalizes a Proof-of-Compute signature to lowercase 64- or 128-char hex or returns null if malformed.
  * @param {string|Buffer} proofOfCompute
  * @returns {string|null}
  */
@@ -376,30 +502,12 @@ function normalizeProofHex(proofOfCompute) {
 }
 
 /**
- * Anti-Replay Proof-of-Compute Economic & Credit Ledger (Requirement R6).
- * Enforces deterministic fixed-point work metering, constant-time PoC verification,
+ * Anti-Replay Proof-of-Compute Economic & Credit Ledger.
+ * Enforces deterministic fixed-point work metering, constant-time / Ed25519 PoC verification,
  * anti-replay double-spend prevention, escrow & fail-closed balance conservation,
- * and a hash-chained immutable audit log.
+ * optional blinded audit privacy mode, and a hash-chained immutable audit log.
  */
 class ProofOfComputeLedger extends EventEmitter {
-  /**
-   * @param {object} [options]
-   * @param {number} [options.baseRatePerMs=0.1]
-   * @param {number} [options.byteWeight=0.05]
-   * @param {number} [options.minCost=1]
-   * @param {number} [options.maxExecutionMs=1500]
-   * @param {number} [options.maxInputSize=10000000]
-   * @param {boolean} [options.allowSelfSettle=false]
-   * @param {boolean} [options.throwOnReplay=true]
-   * @param {boolean} [options.throwOnError=true]
-   * @param {boolean} [options.throwOnInvalidSignature=false]
-   * @param {function(): number} [options.now]
-   * @param {Set<string>|string[]} [options.settledAttestations]
-   * @param {Map<string, Set<string|number>>|object} [options.usedNonces]
-   * @param {Map<string, object>|Array<object>|object} [options.accounts]
-   * @param {Array<object>} [options.escrows]
-   * @param {Array<object>} [options.auditLog]
-   */
   constructor(options = {}) {
     super();
     const opts = options && typeof options === 'object' ? options : {};
@@ -432,31 +540,72 @@ class ProofOfComputeLedger extends EventEmitter {
       throw new RangeError('Invalid maxComplexityFactor: must be a positive finite number');
     }
 
+    this.maxReplayEntries = Number.isSafeInteger(opts.maxReplayEntries) && opts.maxReplayEntries > 0
+      ? opts.maxReplayEntries
+      : DEFAULT_MAX_REPLAY_ENTRIES;
+    this.maxNoncesPerWorker = Number.isSafeInteger(opts.maxNoncesPerWorker) && opts.maxNoncesPerWorker > 0
+      ? opts.maxNoncesPerWorker
+      : DEFAULT_MAX_NONCES_PER_WORKER;
+    this.maxTrackedWorkers = Number.isSafeInteger(opts.maxTrackedWorkers) && opts.maxTrackedWorkers > 0
+      ? opts.maxTrackedWorkers
+      : DEFAULT_MAX_TRACKED_WORKERS;
+
     this.allowSelfSettle = Boolean(opts.allowSelfSettle);
     this.throwOnReplay = opts.throwOnReplay !== undefined ? Boolean(opts.throwOnReplay) : true;
     this.throwOnError = opts.throwOnError !== undefined ? Boolean(opts.throwOnError) : true;
     this.throwOnInvalidSignature = Boolean(opts.throwOnInvalidSignature);
+    this.requireMetricBoundProof = Boolean(opts.requireMetricBoundProof);
+    this.privacyMode = opts.privacyMode === 'blinded' ? 'blinded' : 'standard';
+    this._auditBlindingSalt = (typeof opts.auditBlindingSalt === 'string' && opts.auditBlindingSalt.length > 0)
+      ? opts.auditBlindingSalt
+      : crypto.randomBytes(32).toString('hex');
     this._now = typeof opts.now === 'function' ? opts.now : () => Date.now();
+    this._auditCorrupted = false;
 
-    /** @type {Map<string, { nodeId: string, balance: number, reserved: number, totalEarned: number, totalSpent: number, settledCount: number }>} */
     this.accounts = new Map();
-    /** @type {Map<string, { balanceMicro: bigint, reservedMicro: bigint, totalEarnedMicro: bigint, totalSpentMicro: bigint, settledCount: number }>} */
     this._accountMicro = new Map();
-    /** @type {Map<string, { escrowId: string, requesterId: string, shardId: string|null, amountMicro: bigint }>} */
     this._escrowsById = new Map();
-    /** @type {Map<string, string>} */
     this._escrowIdByShardKey = new Map();
 
-    /** @type {Set<string>} */
     this.settledAttestations = new Set();
-    /** @type {Set<string>} */
     this._settledShardProofs = new Set();
-    /** @type {Map<string, Set<string|number>>} */
     this.usedNonces = new Map();
-    /** @type {Array<object>} */
     this.auditLog = [];
 
     this._hydratePersistedState(opts);
+  }
+
+  _assertNotCorrupted() {
+    if (this._auditCorrupted) {
+      throw new Error('Ledger locked: persisted audit log failed integrity verification');
+    }
+  }
+
+  _blindParticipantId(rolePrefix, participantId) {
+    if (this.privacyMode !== 'blinded') {
+      return participantId;
+    }
+    return crypto
+      .createHmac('sha256', this._auditBlindingSalt)
+      .update(`${rolePrefix}:${participantId}`)
+      .digest('hex')
+      .slice(0, 40);
+  }
+
+  _recordUsedNonce(workerId, nonce) {
+    let workerNonces = this.usedNonces.get(workerId);
+    if (!workerNonces) {
+      while (this.usedNonces.size >= this.maxTrackedWorkers) {
+        const oldestWorker = this.usedNonces.keys().next().value;
+        if (oldestWorker === undefined) break;
+        this.usedNonces.delete(oldestWorker);
+      }
+      workerNonces = new Set();
+    } else {
+      this.usedNonces.delete(workerId);
+    }
+    this.usedNonces.set(workerId, workerNonces);
+    addBoundedSetEntry(workerNonces, nonce, this.maxNoncesPerWorker);
   }
 
   /**
@@ -470,7 +619,7 @@ class ProofOfComputeLedger extends EventEmitter {
       }
       for (const key of opts.settledAttestations) {
         if (typeof key === 'string' && key.length > 0) {
-          this.settledAttestations.add(key);
+          addBoundedSetEntry(this.settledAttestations, key, this.maxReplayEntries);
         }
       }
     }
@@ -481,7 +630,7 @@ class ProofOfComputeLedger extends EventEmitter {
       }
       for (const key of opts.settledShardProofs) {
         if (typeof key === 'string' && key.length > 0) {
-          this._settledShardProofs.add(key);
+          addBoundedSetEntry(this._settledShardProofs, key, this.maxReplayEntries);
         }
       }
     }
@@ -495,8 +644,8 @@ class ProofOfComputeLedger extends EventEmitter {
         ? opts.usedNonces.entries()
         : Object.entries(opts.usedNonces);
       for (const [workerId, nonces] of entries) {
-        if (workerId === '__proto__') {
-          throw new TypeError('Invalid persisted usedNonces key: __proto__ is not permitted');
+        if (workerId === '__proto__' || workerId === 'constructor' || workerId === 'prototype') {
+          throw new TypeError(`Invalid persisted usedNonces key: ${workerId} is not permitted`);
         }
         if (typeof workerId !== 'string' || workerId.trim().length === 0) {
           throw new TypeError('Invalid persisted usedNonces workerId: must be a non-empty string');
@@ -515,7 +664,12 @@ class ProofOfComputeLedger extends EventEmitter {
               `Invalid persisted nonce for ${workerId}: must be a non-empty string or non-negative safe integer`
             );
           }
-          set.add(n);
+          addBoundedSetEntry(set, n, this.maxNoncesPerWorker);
+        }
+        while (this.usedNonces.size >= this.maxTrackedWorkers) {
+          const oldestW = this.usedNonces.keys().next().value;
+          if (oldestW === undefined) break;
+          this.usedNonces.delete(oldestW);
         }
         this.usedNonces.set(workerId, set);
       }
@@ -668,10 +822,6 @@ class ProofOfComputeLedger extends EventEmitter {
     }
   }
 
-  /**
-   * Synchronizes the frozen public account entry in `this.accounts` from internal BigInt state.
-   * @private
-   */
   _syncAccountSnapshot(nodeId) {
     const internal = this._accountMicro.get(nodeId);
     if (!internal) return null;
@@ -687,10 +837,6 @@ class ProofOfComputeLedger extends EventEmitter {
     return snapshot;
   }
 
-  /**
-   * Returns a safe cloned account snapshot with `availableBalance`.
-   * @private
-   */
   _cloneAccount(nodeId) {
     const internal = this._accountMicro.get(nodeId);
     if (!internal) return null;
@@ -708,24 +854,14 @@ class ProofOfComputeLedger extends EventEmitter {
     };
   }
 
-  /**
-   * Validates that `nodeId` is a non-empty string.
-   * @private
-   */
   _assertValidNodeId(nodeId, role = 'nodeId') {
     if (typeof nodeId !== 'string' || nodeId.trim().length === 0) {
       throw new TypeError(`Invalid ${role}: must be a non-empty string`);
     }
   }
 
-  /**
-   * Creates a new account with an initial non-negative finite balance.
-   * Fails closed if the account already exists.
-   * @param {string} nodeId
-   * @param {number} [initialBalance=0]
-   * @returns {object} Cloned account snapshot
-   */
   createAccount(nodeId, initialBalance = 0) {
+    this._assertNotCorrupted();
     this._assertValidNodeId(nodeId, 'nodeId');
     if (this.accounts.has(nodeId)) {
       throw new Error(`Account already exists for nodeId: ${nodeId}`);
@@ -746,14 +882,8 @@ class ProofOfComputeLedger extends EventEmitter {
     return snapshot;
   }
 
-  /**
-   * Credits an account (auto-creating with 0 balance if absent).
-   * Rejects negative, NaN, or infinite amounts with RangeError.
-   * @param {string} nodeId
-   * @param {number} amount
-   * @returns {object} Cloned account snapshot
-   */
   creditAccount(nodeId, amount) {
+    this._assertNotCorrupted();
     this._assertValidNodeId(nodeId, 'nodeId');
     const amountMicro = toMicroCredits(amount, 'amount');
 
@@ -785,34 +915,16 @@ class ProofOfComputeLedger extends EventEmitter {
     return snapshot;
   }
 
-  /**
-   * Alias for `creditAccount` supporting orchestrator funding interfaces.
-   * @param {string} nodeId
-   * @param {number} amount
-   * @returns {object} Cloned account snapshot
-   */
   credit(nodeId, amount) {
     return this.creditAccount(nodeId, amount);
   }
 
-  /**
-   * Alias for `debitAccount`.
-   * @param {string} nodeId
-   * @param {number} amount
-   * @returns {object} Cloned account snapshot
-   */
   debit(nodeId, amount) {
     return this.debitAccount(nodeId, amount);
   }
 
-  /**
-   * Debits an existing account fail-closed.
-   * Throws UnknownAccountError if unknown, InsufficientCreditBalanceError if available balance < amount.
-   * @param {string} nodeId
-   * @param {number} amount
-   * @returns {object} Cloned account snapshot
-   */
   debitAccount(nodeId, amount) {
+    this._assertNotCorrupted();
     this._assertValidNodeId(nodeId, 'nodeId');
     const amountMicro = toMicroCredits(amount, 'amount');
     const internal = this._accountMicro.get(nodeId);
@@ -833,11 +945,6 @@ class ProofOfComputeLedger extends EventEmitter {
     return snapshot;
   }
 
-  /**
-   * Returns current numeric balance for `nodeId` (0 if unknown).
-   * @param {string} nodeId
-   * @returns {number}
-   */
   getBalance(nodeId) {
     if (typeof nodeId !== 'string' || nodeId.length === 0) {
       return 0;
@@ -846,11 +953,6 @@ class ProofOfComputeLedger extends EventEmitter {
     return internal ? fromMicroCredits(internal.balanceMicro) : 0;
   }
 
-  /**
-   * Returns a safe cloned snapshot of account stats, or null if unknown.
-   * @param {string} nodeId
-   * @returns {object|null}
-   */
   getAccount(nodeId) {
     if (typeof nodeId !== 'string' || nodeId.length === 0) {
       return null;
@@ -858,13 +960,6 @@ class ProofOfComputeLedger extends EventEmitter {
     return this._cloneAccount(nodeId);
   }
 
-  /**
-   * Checks whether requester has enough unreserved balance for `cost` without throwing.
-   * Fails closed (`false`) for unknown accounts or invalid costs.
-   * @param {string} requesterId
-   * @param {number} cost
-   * @returns {boolean}
-   */
   canAfford(requesterId, cost) {
     if (typeof requesterId !== 'string' || requesterId.trim().length === 0) {
       return false;
@@ -883,13 +978,6 @@ class ProofOfComputeLedger extends EventEmitter {
     return availableMicro >= costMicro && internal.balanceMicro >= costMicro;
   }
 
-  /**
-   * Enforces fail-closed pre-dispatch balance check.
-   * Throws UnknownAccountError if account is missing, or InsufficientCreditBalanceError if balance < cost.
-   * @param {string} requesterId
-   * @param {number} cost
-   * @returns {boolean}
-   */
   checkCreditAvailable(requesterId, cost) {
     this._assertValidNodeId(requesterId, 'requesterId');
     const costMicro = toMicroCredits(cost, 'cost');
@@ -906,15 +994,8 @@ class ProofOfComputeLedger extends EventEmitter {
     return true;
   }
 
-  /**
-   * Reserves up to `maxCost` in escrow for a requester (optionally scoped to `shardId`),
-   * enforcing fail-closed available balance checks.
-   * @param {string} requesterId
-   * @param {number} maxCost
-   * @param {string} [shardId]
-   * @returns {{ escrowId: string, requesterId: string, shardId: string|null, amount: number, reserved: number, availableBalance: number }}
-   */
   reserveEscrow(requesterId, maxCost, shardId = null) {
+    this._assertNotCorrupted();
     this._assertValidNodeId(requesterId, 'requesterId');
     const costMicro = toMicroCredits(maxCost, 'maxCost');
     if (shardId !== null && shardId !== undefined) {
@@ -949,7 +1030,7 @@ class ProofOfComputeLedger extends EventEmitter {
     internal.reservedMicro = internal.shardedReservedMicro + internal.unshardedReservedMicro;
     this._syncAccountSnapshot(requesterId);
 
-    const escrowId = crypto.randomUUID();
+    const escrowId = `escrow:${crypto.randomUUID()}`;
     this._escrowsById.set(escrowId, {
       escrowId,
       requesterId,
@@ -973,75 +1054,58 @@ class ProofOfComputeLedger extends EventEmitter {
   }
 
   /**
-   * Releases an escrow reservation by `(requesterId, amount, shardId?)` or by `escrowId`.
-   * @param {string} requesterIdOrEscrowId
-   * @param {number} [amount]
-   * @param {string} [shardId]
-   * @returns {{ released: number, requesterId: string, reserved: number, availableBalance: number }}
+   * Releases an escrow reservation by `{ escrowId, requesterId, amount, shardId }` or positional arguments.
+   * Rejects ambiguous identifiers that collide across escrowId and nodeId maps.
    */
   releaseEscrow(requesterIdOrEscrowId, amount, shardId) {
+    this._assertNotCorrupted();
+
+    // Support unambiguous object parameter form: releaseEscrow({ escrowId, requesterId, amount, shardId })
+    if (requesterIdOrEscrowId && typeof requesterIdOrEscrowId === 'object' && !Array.isArray(requesterIdOrEscrowId)) {
+      const spec = requesterIdOrEscrowId;
+      if (spec.escrowId !== undefined) {
+        this._assertValidNodeId(spec.escrowId, 'escrowId');
+        const entry = this._escrowsById.get(spec.escrowId);
+        if (!entry) {
+          throw new RangeError(`Unknown or already released escrowId: ${spec.escrowId}`);
+        }
+        if (spec.requesterId !== undefined && entry.requesterId !== spec.requesterId) {
+          throw new Error(`Escrow ownership mismatch: ${spec.escrowId} does not belong to ${spec.requesterId}`);
+        }
+        return this._releaseTargetedEscrowEntry(entry, spec.amount);
+      }
+      return this.releaseEscrow(spec.requesterId, spec.amount, spec.shardId);
+    }
+
     this._assertValidNodeId(requesterIdOrEscrowId, 'requesterIdOrEscrowId');
     const hasShardId = shardId !== undefined && shardId !== null;
     if (hasShardId) {
       this._assertValidNodeId(shardId, 'shardId');
     }
 
-    const releaseTargetedEntry = (entry) => {
-      const internal = this._accountMicro.get(entry.requesterId);
-      if (!internal) {
-        throw new UnknownAccountError(`Unknown account for escrow: ${entry.requesterId}`);
+    // 1-arg call: strictly by escrowId
+    if (amount === undefined && !hasShardId) {
+      const entry = this._escrowsById.get(requesterIdOrEscrowId);
+      if (!entry) {
+        throw new RangeError(`Unknown or already released escrowId: ${requesterIdOrEscrowId}`);
       }
-      const releaseMicro = amount !== undefined ? toMicroCredits(amount, 'amount') : entry.amountMicro;
-      if (releaseMicro > entry.amountMicro) {
-        throw new RangeError(
-          `Cannot release ${fromMicroCredits(releaseMicro)} from escrow ${entry.escrowId}: escrow only holds ${fromMicroCredits(entry.amountMicro)}`
+      return this._releaseTargetedEscrowEntry(entry, undefined);
+    }
+
+    // 2-arg call without shardId: reject if identifier collides across escrowId and account maps
+    if (!hasShardId) {
+      const isEscrow = this._escrowsById.has(requesterIdOrEscrowId);
+      const isAccount = this._accountMicro.has(requesterIdOrEscrowId);
+      if (isEscrow && isAccount) {
+        throw new Error(
+          `Ambiguous releaseEscrow identifier '${requesterIdOrEscrowId}': matches both an escrowId and an account; use { escrowId } or { requesterId, amount }`
         );
       }
-      if (internal.reservedMicro < releaseMicro) {
-        throw new RangeError('Escrow release underflow: reserved balance smaller than release amount');
+      if (isEscrow) {
+        return this._releaseTargetedEscrowEntry(this._escrowsById.get(requesterIdOrEscrowId), amount);
       }
-      if (entry.shardId !== null) {
-        internal.shardedReservedMicro = internal.shardedReservedMicro >= releaseMicro
-          ? internal.shardedReservedMicro - releaseMicro
-          : 0n;
-      } else {
-        internal.unshardedReservedMicro = internal.unshardedReservedMicro >= releaseMicro
-          ? internal.unshardedReservedMicro - releaseMicro
-          : 0n;
-      }
-      internal.reservedMicro = internal.shardedReservedMicro + internal.unshardedReservedMicro;
-      entry.amountMicro -= releaseMicro;
-      if (entry.amountMicro === 0n) {
-        this._escrowsById.delete(entry.escrowId);
-        if (entry.shardId !== null) {
-          this._escrowIdByShardKey.delete(encodeCompositeKey(entry.requesterId, entry.shardId));
-        }
-      }
-      this._syncAccountSnapshot(entry.requesterId);
-      const res = {
-        released: fromMicroCredits(releaseMicro),
-        requesterId: entry.requesterId,
-        reserved: fromMicroCredits(internal.reservedMicro),
-        availableBalance: fromMicroCredits(internal.balanceMicro - internal.reservedMicro)
-      };
-      this.emit('escrowReleased', res);
-      return res;
-    };
-
-    // Form 1: releaseEscrow(escrowId) or releaseEscrow(escrowId, partialAmount)
-    if (
-      !hasShardId &&
-      this._escrowsById.has(requesterIdOrEscrowId) &&
-      (amount === undefined || !this._accountMicro.has(requesterIdOrEscrowId))
-    ) {
-      return releaseTargetedEntry(this._escrowsById.get(requesterIdOrEscrowId));
     }
 
-    if (amount === undefined && !hasShardId) {
-      throw new RangeError(`Unknown or already released escrowId: ${requesterIdOrEscrowId}`);
-    }
-
-    // Form 2: releaseEscrow(requesterId, amount?, shardId?)
     const requesterId = requesterIdOrEscrowId;
     const internal = this._accountMicro.get(requesterId);
     if (!internal) {
@@ -1057,10 +1121,9 @@ class ProofOfComputeLedger extends EventEmitter {
       if (!entry) {
         throw new RangeError(`No active escrow for requester ${requesterId} and shard ${shardId}`);
       }
-      return releaseTargetedEntry(entry);
+      return this._releaseTargetedEscrowEntry(entry, amount);
     }
 
-    // Form 3: Unsharded release releaseEscrow(requesterId, amount) -> ONLY releases shardId === null escrows
     const releaseMicro = toMicroCredits(amount, 'amount');
     let unshardedTotalMicro = 0n;
     const unshardedEntries = [];
@@ -1108,15 +1171,48 @@ class ProofOfComputeLedger extends EventEmitter {
     return res;
   }
 
-  /**
-   * Deterministic Proof-of-Compute work metering:
-   *   Credit = max(minCost, round6((min(T, maxExecutionMs) * baseRatePerMs + min(S, maxInputSize) * byteWeight) * complexityFactor))
-   * Returns 0 when work is 0 (0ms & 0 items, or complexityFactor === 0).
-   * @param {number} executionTimeMs
-   * @param {number} inputSize
-   * @param {number} [complexityFactor=1]
-   * @returns {number}
-   */
+  _releaseTargetedEscrowEntry(entry, amount) {
+    const internal = this._accountMicro.get(entry.requesterId);
+    if (!internal) {
+      throw new UnknownAccountError(`Unknown account for escrow: ${entry.requesterId}`);
+    }
+    const releaseMicro = amount !== undefined ? toMicroCredits(amount, 'amount') : entry.amountMicro;
+    if (releaseMicro > entry.amountMicro) {
+      throw new RangeError(
+        `Cannot release ${fromMicroCredits(releaseMicro)} from escrow ${entry.escrowId}: escrow only holds ${fromMicroCredits(entry.amountMicro)}`
+      );
+    }
+    if (internal.reservedMicro < releaseMicro) {
+      throw new RangeError('Escrow release underflow: reserved balance smaller than release amount');
+    }
+    if (entry.shardId !== null) {
+      internal.shardedReservedMicro = internal.shardedReservedMicro >= releaseMicro
+        ? internal.shardedReservedMicro - releaseMicro
+        : 0n;
+    } else {
+      internal.unshardedReservedMicro = internal.unshardedReservedMicro >= releaseMicro
+        ? internal.unshardedReservedMicro - releaseMicro
+        : 0n;
+    }
+    internal.reservedMicro = internal.shardedReservedMicro + internal.unshardedReservedMicro;
+    entry.amountMicro -= releaseMicro;
+    if (entry.amountMicro === 0n) {
+      this._escrowsById.delete(entry.escrowId);
+      if (entry.shardId !== null) {
+        this._escrowIdByShardKey.delete(encodeCompositeKey(entry.requesterId, entry.shardId));
+      }
+    }
+    this._syncAccountSnapshot(entry.requesterId);
+    const res = {
+      released: fromMicroCredits(releaseMicro),
+      requesterId: entry.requesterId,
+      reserved: fromMicroCredits(internal.reservedMicro),
+      availableBalance: fromMicroCredits(internal.balanceMicro - internal.reservedMicro)
+    };
+    this.emit('escrowReleased', res);
+    return res;
+  }
+
   calculateCredit(executionTimeMs, inputSize, complexityFactor = 1) {
     if (typeof executionTimeMs !== 'number') {
       throw new TypeError('Invalid executionTimeMs: must be a number');
@@ -1163,15 +1259,6 @@ class ProofOfComputeLedger extends EventEmitter {
     return fromMicroCredits(finalMicro);
   }
 
-  /**
-   * Computes the canonical SHA-256 attestation key for `(shardId, workerId, proofOfCompute)`.
-   * Intentionally excludes `requesterId` and `attestationNonce` so replay across requesters or
-   * with altered nonces cannot bypass double-spend detection.
-   * @param {string} shardId
-   * @param {string} workerId
-   * @param {string|Buffer} proofOfCompute
-   * @returns {string} 64-character hex SHA-256 key
-   */
   computeAttestationKey(shardId, workerId, proofOfCompute) {
     this._assertValidNodeId(shardId, 'shardId');
     this._assertValidNodeId(workerId, 'workerId');
@@ -1182,11 +1269,6 @@ class ProofOfComputeLedger extends EventEmitter {
     return sha256Hex(encodeCompositeKey(shardId, workerId, normalizedProof));
   }
 
-  /**
-   * Checks whether an attestation key is valid and settled.
-   * @param {string} attestationKey
-   * @returns {boolean}
-   */
   hasSettledAttestation(attestationKey) {
     if (typeof attestationKey !== 'string' || attestationKey.length === 0) {
       return false;
@@ -1195,13 +1277,12 @@ class ProofOfComputeLedger extends EventEmitter {
   }
 
   /**
-   * Verifies Proof-of-Compute HMAC-SHA256 attestation, checks anti-replay attestation & nonce sets,
-   * validates requester credit balance, and atomically settles debit/credit + hash-chained audit entry.
-   * Zero state is modified if any validation fails.
-   * @param {object} params
-   * @returns {object}
+   * Verifies Proof-of-Compute attestation (Ed25519 metric-bound or explicit-secret HMAC-SHA256),
+   * checks anti-replay attestation & nonce sets, validates requester credit balance,
+   * and atomically settles debit/credit + hash-chained audit entry.
    */
   verifyAndSettle(params) {
+    this._assertNotCorrupted();
     if (!params || typeof params !== 'object') {
       throw new TypeError('Invalid settlement params: must be a non-null object');
     }
@@ -1214,6 +1295,7 @@ class ProofOfComputeLedger extends EventEmitter {
       proofOfCompute,
       executionMetrics,
       workerPublicKey,
+      workerIdentityPublicKey,
       hmacSecret,
       attestationNonce,
       expectedInputSize,
@@ -1284,7 +1366,6 @@ class ProofOfComputeLedger extends EventEmitter {
     const cost = this.calculateCredit(executionTimeMs, inputSize, complexityFactor);
     const costMicro = toMicroCredits(cost, 'cost');
 
-    // Validate claimed inputSize against actual partition size when available (T2.F29.04)
     if (expectedInputSize !== undefined) {
       if (typeof expectedInputSize !== 'number' || !Number.isSafeInteger(expectedInputSize) || expectedInputSize < 0) {
         throw new RangeError('Invalid expectedInputSize: must be a non-negative safe integer');
@@ -1315,7 +1396,7 @@ class ProofOfComputeLedger extends EventEmitter {
       }
     }
 
-    // 1. Validate shardId, resultData, proof format, and HMAC-SHA256 PoC signature BEFORE touching replay/account state
+    // 1. Validate shardId, resultData, proof format, and signature BEFORE touching replay/account state
     if (typeof shardId !== 'string' || shardId.trim().length === 0) {
       const msg = 'Invalid shardId: must be a non-empty string';
       if (shouldThrowOnBadSig) throw new TypeError(msg);
@@ -1353,16 +1434,37 @@ class ProofOfComputeLedger extends EventEmitter {
       };
     }
 
-    // Enforce strict secret selection: if hmacSecret is explicitly supplied, do NOT fall back to public key
-    const hasExplicitSecret = hmacSecret !== undefined && hmacSecret !== null;
-    const verificationSecret = hasExplicitSecret ? hmacSecret : workerPublicKey;
+    const isEd25519Sig = normalizedProof.length === 128;
+    let verificationSecret;
+    if (isEd25519Sig) {
+      verificationSecret = workerIdentityPublicKey || workerPublicKey;
+    } else {
+      // NEVER fall back to workerPublicKey for symmetric HMAC verification
+      if (hmacSecret === undefined || hmacSecret === null || isPublicKeyLikeHmacSecret(hmacSecret, workerPublicKey)) {
+        const msg = 'Proof-of-Compute verification failed: explicit symmetric hmacSecret required (publicKey HMAC fallback disabled)';
+        if (shouldThrowOnBadSig) throw new Error(msg);
+        return {
+          settled: false,
+          cost: 0,
+          requesterBalance: this.getBalance(requesterId),
+          workerBalance: this.getBalance(workerId),
+          error: msg
+        };
+      }
+      verificationSecret = hmacSecret;
+    }
+
     const sigValid = verifyHmacProof(shardId, resultData, normalizedProof, verificationSecret, {
       workerId,
       requesterId,
-      executionMetrics
+      executionMetrics,
+      workerPublicKey,
+      requireMetricBoundProof: this.requireMetricBoundProof || Boolean(params.requireMetricBoundProof)
     });
     if (!sigValid) {
-      const msg = 'Proof-of-Compute verification failed: invalid HMAC-SHA256 signature';
+      const msg = isEd25519Sig
+        ? 'Proof-of-Compute verification failed: invalid Ed25519 metric-bound attestation signature'
+        : 'Proof-of-Compute verification failed: invalid HMAC-SHA256 signature';
       if (shouldThrowOnBadSig) throw new Error(msg);
       return {
         settled: false,
@@ -1544,16 +1646,11 @@ class ProofOfComputeLedger extends EventEmitter {
       this._syncAccountSnapshot(workerId);
     }
 
-    this.settledAttestations.add(attestationHash);
-    this._settledShardProofs.add(shardProofHash);
+    addBoundedSetEntry(this.settledAttestations, attestationHash, this.maxReplayEntries);
+    addBoundedSetEntry(this._settledShardProofs, shardProofHash, this.maxReplayEntries);
 
     if (attestationNonce !== undefined) {
-      let workerNonces = this.usedNonces.get(workerId);
-      if (!workerNonces) {
-        workerNonces = new Set();
-        this.usedNonces.set(workerId, workerNonces);
-      }
-      workerNonces.add(attestationNonce);
+      this._recordUsedNonce(workerId, attestationNonce);
     }
 
     const requesterBalance = fromMicroCredits(requester.balanceMicro);
@@ -1565,12 +1662,15 @@ class ProofOfComputeLedger extends EventEmitter {
     const index = this.auditLog.length;
     const timestamp = this._now();
 
+    const auditRequesterId = this._blindParticipantId('req', requesterId);
+    const auditWorkerId = this._blindParticipantId('wrk', workerId);
+
     const auditPayload = {
       index,
       timestamp,
       type: 'SETTLEMENT',
-      requesterId,
-      workerId,
+      requesterId: auditRequesterId,
+      workerId: auditWorkerId,
       shardId,
       cost,
       requesterBalance,
@@ -1660,10 +1760,6 @@ class ProofOfComputeLedger extends EventEmitter {
     return { valid: true, length: this.auditLog.length };
   }
 
-  /**
-   * Computes exact total credits across all accounts using BigInt micro-credits.
-   * @returns {number}
-   */
   getTotalBalance() {
     let sumMicro = 0n;
     for (const internal of this._accountMicro.values()) {
@@ -1672,10 +1768,6 @@ class ProofOfComputeLedger extends EventEmitter {
     return fromMicroCredits(sumMicro);
   }
 
-  /**
-   * Computes exact total reserved escrow credits across all accounts.
-   * @returns {number}
-   */
   getTotalReserved() {
     let sumMicro = 0n;
     for (const internal of this._accountMicro.values()) {
@@ -1685,10 +1777,16 @@ class ProofOfComputeLedger extends EventEmitter {
   }
 
   /**
-   * Exports JSON-serializable state snapshot for persistence / ledger restart recovery.
+   * Exports JSON-serializable state snapshot (preserving all policy parameters)
+   * with optional Ed25519 signature over the canonical snapshot body.
+   * @param {object} [options]
+   * @param {crypto.KeyObject} [options.privateKey]
+   * @param {string|Buffer|crypto.KeyObject} [options.publicKey]
+   * @param {boolean} [options.omitBlindingSalt=false]
    * @returns {object}
    */
-  exportState() {
+  exportState(options = {}) {
+    const opts = options && typeof options === 'object' ? options : {};
     const accounts = [];
     for (const [nodeId, internal] of this._accountMicro.entries()) {
       accounts.push({
@@ -1720,7 +1818,7 @@ class ProofOfComputeLedger extends EventEmitter {
 
     const usedNonces = {};
     for (const [workerId, set] of this.usedNonces.entries()) {
-      if (workerId === '__proto__') continue;
+      if (workerId === '__proto__' || workerId === 'constructor' || workerId === 'prototype') continue;
       Object.defineProperty(usedNonces, workerId, {
         value: Array.from(set),
         enumerable: true,
@@ -1729,12 +1827,22 @@ class ProofOfComputeLedger extends EventEmitter {
       });
     }
 
-    return {
+    const snapshot = {
       baseRatePerMs: this.baseRatePerMs,
       byteWeight: this.byteWeight,
       minCost: this.minCost,
       maxExecutionMs: this.maxExecutionMs,
       maxInputSize: this.maxInputSize,
+      maxComplexityFactor: this.maxComplexityFactor,
+      allowSelfSettle: this.allowSelfSettle,
+      throwOnReplay: this.throwOnReplay,
+      throwOnError: this.throwOnError,
+      throwOnInvalidSignature: this.throwOnInvalidSignature,
+      requireMetricBoundProof: this.requireMetricBoundProof,
+      privacyMode: this.privacyMode,
+      maxReplayEntries: this.maxReplayEntries,
+      maxNoncesPerWorker: this.maxNoncesPerWorker,
+      maxTrackedWorkers: this.maxTrackedWorkers,
       accounts,
       escrows,
       settledAttestations: Array.from(this.settledAttestations),
@@ -1742,10 +1850,24 @@ class ProofOfComputeLedger extends EventEmitter {
       usedNonces,
       auditLog: this.auditLog.map((e) => clonePlainObjectSafe(e))
     };
+
+    if (this.privacyMode === 'blinded' && !opts.omitBlindingSalt) {
+      snapshot.auditBlindingSalt = this._auditBlindingSalt;
+    }
+
+    if (opts.privateKey) {
+      const bodyBytes = Buffer.from(`open-side:v1:ledger-state:${canonicalJson(buildExportedStateBody(snapshot))}`, 'utf8');
+      snapshot.stateSignature = crypto.sign(null, bodyBytes, opts.privateKey).toString('hex');
+      const pubObj = opts.publicKey ? parseEd25519KeyObject(opts.publicKey) : crypto.createPublicKey(opts.privateKey);
+      snapshot.stateSignerPublicKey = pubObj.export({ type: 'spki', format: 'der' }).toString('hex');
+    }
+
+    return snapshot;
   }
 
   /**
-   * Reconstructs a ledger instance from an exported state snapshot.
+   * Reconstructs a ledger instance from an exported state snapshot, verifying optional
+   * Ed25519 state signature and running verifyAuditLog().
    * @param {object} snapshot
    * @param {object} [options]
    * @returns {ProofOfComputeLedger}
@@ -1755,12 +1877,40 @@ class ProofOfComputeLedger extends EventEmitter {
       throw new TypeError('Invalid ledger snapshot: must be a non-null object');
     }
     const opts = options && typeof options === 'object' ? options : {};
-    return new ProofOfComputeLedger({
+
+    if (snapshot.stateSignature !== undefined || opts.requireStateSignature === true) {
+      if (typeof snapshot.stateSignature !== 'string' || !/^[0-9a-fA-F]{128}$/.test(snapshot.stateSignature)) {
+        throw new Error('Invalid ledger snapshot: missing or malformed stateSignature');
+      }
+      const signerKey = opts.stateSignerPublicKey || snapshot.stateSignerPublicKey;
+      if (!signerKey) {
+        throw new Error('Invalid ledger snapshot: missing stateSignerPublicKey');
+      }
+      const pubObj = parseEd25519KeyObject(signerKey);
+      const bodyBytes = Buffer.from(`open-side:v1:ledger-state:${canonicalJson(buildExportedStateBody(snapshot))}`, 'utf8');
+      const sigBuf = Buffer.from(snapshot.stateSignature, 'hex');
+      if (!crypto.verify(null, bodyBytes, pubObj, sigBuf)) {
+        throw new Error('Invalid ledger snapshot: Ed25519 stateSignature verification failed');
+      }
+    }
+
+    const ledger = new ProofOfComputeLedger({
       baseRatePerMs: snapshot.baseRatePerMs,
       byteWeight: snapshot.byteWeight,
       minCost: snapshot.minCost,
       maxExecutionMs: snapshot.maxExecutionMs,
       maxInputSize: snapshot.maxInputSize,
+      ...(snapshot.maxComplexityFactor !== undefined ? { maxComplexityFactor: snapshot.maxComplexityFactor } : {}),
+      ...(snapshot.allowSelfSettle !== undefined ? { allowSelfSettle: snapshot.allowSelfSettle } : {}),
+      ...(snapshot.throwOnReplay !== undefined ? { throwOnReplay: snapshot.throwOnReplay } : {}),
+      ...(snapshot.throwOnError !== undefined ? { throwOnError: snapshot.throwOnError } : {}),
+      ...(snapshot.throwOnInvalidSignature !== undefined ? { throwOnInvalidSignature: snapshot.throwOnInvalidSignature } : {}),
+      ...(snapshot.requireMetricBoundProof !== undefined ? { requireMetricBoundProof: snapshot.requireMetricBoundProof } : {}),
+      ...(snapshot.privacyMode !== undefined ? { privacyMode: snapshot.privacyMode } : {}),
+      ...(snapshot.auditBlindingSalt !== undefined ? { auditBlindingSalt: snapshot.auditBlindingSalt } : {}),
+      ...(snapshot.maxReplayEntries !== undefined ? { maxReplayEntries: snapshot.maxReplayEntries } : {}),
+      ...(snapshot.maxNoncesPerWorker !== undefined ? { maxNoncesPerWorker: snapshot.maxNoncesPerWorker } : {}),
+      ...(snapshot.maxTrackedWorkers !== undefined ? { maxTrackedWorkers: snapshot.maxTrackedWorkers } : {}),
       accounts: snapshot.accounts,
       ...(snapshot.escrows !== undefined ? { escrows: snapshot.escrows } : {}),
       settledAttestations: snapshot.settledAttestations,
@@ -1769,6 +1919,16 @@ class ProofOfComputeLedger extends EventEmitter {
       auditLog: snapshot.auditLog,
       ...opts
     });
+
+    const auditCheck = ledger.verifyAuditLog();
+    if (!auditCheck.valid) {
+      ledger._auditCorrupted = true;
+      if (opts.strict === true || opts.throwOnInvalidAudit === true) {
+        throw new Error(`Persisted auditLog integrity violation: ${auditCheck.error}`);
+      }
+    }
+
+    return ledger;
   }
 }
 
