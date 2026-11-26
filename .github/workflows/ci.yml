@@ -36,16 +36,17 @@ jobs:
       - name: Check syntax across all source and CLI modules
         run: npm run check
 
-      - name: Verify TypeScript declarations
+      - name: Verify TypeScript declarations against runtime exports
         run: npm run test:types
 
       - name: Verify CLI binary execution
         run: |
           node bin/open-side.js --version
           node bin/open-side.js --help
-          node bin/open-side.js info
+          node bin/open-side.js info --json
+          node bin/open-side.js doctor --json
 
-      - name: Run protocol test suite (466 tests)
+      - name: Run protocol test suite
         run: npm test
 
       - name: Run protocol simulation

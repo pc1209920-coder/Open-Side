@@ -1,11 +1,18 @@
 const crypto = require('node:crypto');
 const EventEmitter = require('node:events');
+const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
 const { MeshCryptoEngine } = require('./crypto');
 const { GridRouter, QueueFullError } = require('./router');
 const { StandbySandbox } = require('./sandbox');
+const {
+  PRIVACY_PRESETS,
+  DEFAULT_PRIVACY_PRESET,
+  getPrivacyPreset,
+  normalizeGuardrails
+} = require('./config');
 
 const DEFAULT_QUEUE_TIMEOUT_MS = 5000;
 const DEFAULT_SHARD_TIMEOUT_MS = 10000;
@@ -92,10 +99,19 @@ class ComputeSea extends EventEmitter {
     this._P2PNodeClass = options.P2PNode || null;
     this._LedgerClass = options.ProofOfComputeLedger || null;
 
-    this.enableP2P = options.enableP2P !== undefined ? Boolean(options.enableP2P) : true;
-    this.failClosed = Boolean(options.failClosed);
-    this.strictTransport = Boolean(options.strictTransport);
-    this.allowLocalLoopback = options.allowLocalLoopback !== undefined ? Boolean(options.allowLocalLoopback) : true;
+    const presetName = options.privacyPreset || DEFAULT_PRIVACY_PRESET;
+    this.privacyPreset = getPrivacyPreset(presetName).id;
+    const activePreset = getPrivacyPreset(this.privacyPreset);
+    this.guardrails = normalizeGuardrails({
+      ...(options.guardrails || {}),
+      ...(options.maxCpuThreshold !== undefined ? { maxCpuThreshold: options.maxCpuThreshold } : {}),
+      ...(options.minFreeMemRatio !== undefined ? { minFreeMemRatio: options.minFreeMemRatio } : {})
+    });
+
+    this.enableP2P = options.enableP2P !== undefined ? Boolean(options.enableP2P) : activePreset.enableP2P;
+    this.failClosed = options.failClosed !== undefined ? Boolean(options.failClosed) : activePreset.failClosed;
+    this.strictTransport = options.strictTransport !== undefined ? Boolean(options.strictTransport) : activePreset.strictTransport;
+    this.allowLocalLoopback = options.allowLocalLoopback !== undefined ? Boolean(options.allowLocalLoopback) : activePreset.allowLocalLoopback;
     this.defaultChunkSize = options.chunkSize !== undefined ? options.chunkSize : DEFAULT_CHUNK_SIZE;
     this.defaultQueueTimeoutMs = options.queueTimeoutMs !== undefined
       ? options.queueTimeoutMs
@@ -116,23 +132,47 @@ class ComputeSea extends EventEmitter {
       throw new RangeError('Invalid shardTimeoutMs: must be a positive finite number');
     }
 
-    this.crypto = options.crypto || new MeshCryptoEngine(options.cryptoOptions);
     this.p2pNode = options.p2pNode || null;
+    if (options.crypto) {
+      this.crypto = options.crypto;
+    } else if (this.p2pNode && this.p2pNode.crypto) {
+      this.crypto = this.p2pNode.crypto;
+    } else {
+      this.crypto = new MeshCryptoEngine(options.cryptoOptions);
+    }
 
     if (!this.p2pNode && this.enableP2P) {
       const P2PNodeClass = this._resolveP2PNodeClass();
       if (P2PNodeClass) {
-        this.p2pNode = new P2PNodeClass({ crypto: this.crypto, ...(options.p2pOptions || {}) });
+        const mergedP2POptions = {
+          ...(activePreset.requireHandshakeSignature ? { requireHandshakeSignature: true } : {}),
+          ...(options.p2pOptions || {}),
+          crypto: this.crypto
+        };
+        this.p2pNode = new P2PNodeClass(mergedP2POptions);
       }
     }
 
-    if (this.p2pNode && this.p2pNode.crypto && !options.crypto) {
-      this.crypto = this.p2pNode.crypto;
-    }
+    this.nodeId = (typeof options.nodeId === 'string' && options.nodeId)
+      ? options.nodeId
+      : ((this.p2pNode && this.p2pNode.nodeId) ? this.p2pNode.nodeId : this.crypto.nodeId);
 
-    this.nodeId = (this.p2pNode && this.p2pNode.nodeId) ? this.p2pNode.nodeId : this.crypto.nodeId;
-    this.router = options.router || new GridRouter(this.nodeId, options.routerOptions);
-    this.sandbox = options.sandbox || new StandbySandbox(options.sandboxOptions);
+    const routerOptions = {
+      ...(options.maxCpuThreshold !== undefined ? { maxCpuThreshold: options.maxCpuThreshold } : {}),
+      ...(options.minFreeMemRatio !== undefined ? { minFreeMemRatio: options.minFreeMemRatio } : {}),
+      ...(options.routerOptions || {})
+    };
+    if (routerOptions.requireRegisteredPeers === undefined) {
+      routerOptions.requireRegisteredPeers = true;
+    }
+    this.router = options.router || new GridRouter(this.nodeId, routerOptions);
+
+    const sandboxOptions = {
+      maxMemoryMb: this.guardrails.maxMemoryMb,
+      privacyMode: activePreset.sandboxPrivacyMode,
+      ...(options.sandboxOptions || {})
+    };
+    this.sandbox = options.sandbox || new StandbySandbox(sandboxOptions);
 
     this.ledger = null;
     if (options.ledger !== undefined) {
@@ -165,6 +205,10 @@ class ComputeSea extends EventEmitter {
     this._loopbackFallbackCrypto = null;
     this._closed = false;
     this._closing = false;
+    this._paused = false;
+    this._teardownPromise = null;
+    this._internalPocSecret = crypto.randomBytes(32);
+    this._joinedMeshes = [];
     this._peerEpochMutexes = new Map();
 
     this._teardownGracePeriodMs = typeof options.teardownGracePeriodMs === 'number' && Number.isFinite(options.teardownGracePeriodMs) && options.teardownGracePeriodMs > 0
@@ -190,7 +234,13 @@ class ComputeSea extends EventEmitter {
     const P2PNodeClass = tryRequireOptional('./node', 'P2PNode');
     const LedgerClass = tryRequireOptional('./ledger', 'ProofOfComputeLedger');
     const sandboxProto = StandbySandbox && StandbySandbox.prototype;
+    let version = '1.0.0';
+    try {
+      const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', 'package.json'), 'utf8'));
+      if (pkg && pkg.version) version = pkg.version;
+    } catch {}
     return {
+      version,
       crypto: typeof MeshCryptoEngine === 'function',
       router: typeof GridRouter === 'function',
       sandbox: typeof StandbySandbox === 'function',
@@ -201,11 +251,16 @@ class ComputeSea extends EventEmitter {
       ),
       p2p: Boolean(P2PNodeClass),
       ledger: Boolean(LedgerClass),
-      wasm: typeof WasmEngine === 'function' || Boolean(tryRequireOptional('./wasm', 'WasmEngine')),
-      dht: typeof KademliaDHT === 'function' || Boolean(tryRequireOptional('./dht', 'KademliaDHT')),
-      nat: typeof StunClient === 'function' || Boolean(tryRequireOptional('./transport/nat', 'StunClient')),
-      websocket: typeof WebSocketServer === 'function' || Boolean(tryRequireOptional('./transport/websocket', 'WebSocketServer')),
-      gateway: typeof OpenSideGateway === 'function' || Boolean(tryRequireOptional('./gateway', 'OpenSideGateway'))
+      wasm: Boolean(tryRequireOptional('./wasm', 'WasmEngine')),
+      dht: Boolean(tryRequireOptional('./dht', 'KademliaDHT')),
+      nat: Boolean(tryRequireOptional('./transport/nat', 'StunClient')),
+      websocket: Boolean(tryRequireOptional('./transport/websocket', 'WebSocketServer')),
+      gateway: Boolean(tryRequireOptional('./gateway', 'OpenSideGateway')),
+      checkpoint: Boolean(tryRequireOptional('./checkpoint', 'CheckpointManager')),
+      daemon: Boolean(tryRequireOptional('./daemon', 'OpenSideDaemon')),
+      ui: Boolean(tryRequireOptional('./ui', 'OpenSideUI')),
+      invite: Boolean(tryRequireOptional('./transport/invite', 'createInviteUri')),
+      config: Boolean(tryRequireOptional('./config', 'getPrivacyPreset'))
     };
   }
 
@@ -369,7 +424,249 @@ class ComputeSea extends EventEmitter {
   }
 
   getTelemetry() {
-    return this.router.getHardwareTelemetry();
+    const t = this.router.getHardwareTelemetry();
+    if (this._paused) {
+      return { ...t, standbyReady: false, paused: true, loadShedState: 'PAUSED' };
+    }
+    return t;
+  }
+
+  getPublicTelemetry() {
+    if (typeof this.router.getPublicTelemetry === 'function') {
+      const pub = this.router.getPublicTelemetry();
+      return this._paused ? { ...pub, standbyReady: false, paused: true } : pub;
+    }
+    const raw = this.getTelemetry();
+    const loadPct = Math.round((raw.cpuLoad || 0) * 100);
+    const loadBucket = loadPct <= 10 ? '0-10%' : (loadPct <= 25 ? '11-25%' : (loadPct <= 50 ? '26-50%' : '50%+'));
+    const memPct = Math.round((raw.freeMemRatio || 0) * 100);
+    const memBucket = memPct >= 50 ? '50%+' : (memPct >= 25 ? '25-49%' : (memPct >= 10 ? '10-24%' : '<10%'));
+    const cores = raw.cpuCount || 1;
+    const tier = cores >= 16 ? 'TIER_1' : (cores >= 6 ? 'TIER_2' : 'TIER_3');
+    return {
+      standbyReady: Boolean(raw.standbyReady && !this._paused),
+      paused: this._paused,
+      tier,
+      loadBucket,
+      memBucket
+    };
+  }
+
+  isPaused() {
+    return this._paused;
+  }
+
+  pause() {
+    if (!this._paused) {
+      this._paused = true;
+      this.emit('paused', { nodeId: this.nodeId });
+    }
+    return true;
+  }
+
+  resume() {
+    if (this._paused) {
+      this._paused = false;
+      this.emit('resumed', { nodeId: this.nodeId });
+      if (this.router && this.router.taskQueue.length > 0) {
+        try { this.router.flushQueue(); } catch {}
+      }
+    }
+    return true;
+  }
+
+  setPrivacyPreset(presetName) {
+    const preset = getPrivacyPreset(presetName);
+    this.privacyPreset = preset.id;
+    this.failClosed = preset.failClosed;
+    this.strictTransport = preset.strictTransport;
+    this.allowLocalLoopback = preset.allowLocalLoopback;
+    if (this.sandbox) {
+      this.sandbox.privacyMode = preset.sandboxPrivacyMode;
+    }
+    this.emit('privacyPresetChanged', { preset: preset.id, label: preset.label });
+    return preset;
+  }
+
+  updateGuardrails(nextGuardrails = {}) {
+    const normalized = normalizeGuardrails({ ...this.guardrails, ...nextGuardrails });
+    this.guardrails = normalized;
+    if (this.router) {
+      this.router.maxCpuThreshold = normalized.maxCpuThreshold;
+      this.router.minFreeMemRatio = normalized.minFreeMemRatio;
+    }
+    this.emit('guardrailsUpdated', normalized);
+    return normalized;
+  }
+
+  getStatusSnapshot() {
+    const peers = [];
+    for (const [id, peer] of this.router.peerTable.entries()) {
+      peers.push({
+        nodeId: id,
+        standbyReady: Boolean(peer.standbyReady),
+        tier: peer.tier || 'TIER_3',
+        latencyMs: peer.latencyMs,
+        reputationScore: peer.reputationScore ?? 0.8,
+        activeShards: peer.activeShards || 0
+      });
+    }
+    let completed = 0;
+    let active = 0;
+    for (const wl of this._workloads.values()) {
+      if (wl.settled) completed += 1;
+      else active += 1;
+    }
+    return {
+      nodeId: this.nodeId,
+      paused: this._paused,
+      privacyPreset: this.privacyPreset,
+      peers,
+      joinedMeshes: this._joinedMeshes.slice(),
+      workloads: {
+        total: this._workloads.size,
+        active,
+        completed
+      },
+      ledger: {
+        enabled: Boolean(this.ledger),
+        balance: this.ledger && typeof this.ledger.getBalance === 'function' ? this.ledger.getBalance(this.nodeId) : null
+      }
+    };
+  }
+
+  createInvite(options = {}) {
+    const inviteMod = tryRequireOptional('./transport/invite');
+    const meshId = options.meshId || crypto.randomBytes(16).toString('hex');
+    const meshName = options.meshName || options.name || 'Open-Side Compute Mesh';
+    const ttlMs = typeof options.ttlMs === 'number' && options.ttlMs > 0 ? options.ttlMs : 86400000;
+    const endpoints = Array.isArray(options.endpoints) ? options.endpoints.slice() : [];
+    if (endpoints.length === 0 && this.p2pNode && this.p2pNode.port) {
+      const host = this.p2pNode.address || '127.0.0.1';
+      endpoints.push(`${host}:${this.p2pNode.port}`);
+    }
+
+    if (inviteMod && typeof inviteMod.createInviteUri === 'function') {
+      const uri = inviteMod.createInviteUri({
+        meshId,
+        meshName,
+        endpoints,
+        dhtBootstrap: options.dhtBootstrap || [],
+        publicKey: this.crypto.identityPublicKeyHex,
+        privateKey: this.crypto.identityPrivateKey,
+        privacyPreset: options.privacyPreset || this.privacyPreset,
+        ttlMs
+      });
+      const descriptor = typeof inviteMod.createMeshDescriptor === 'function'
+        ? inviteMod.createMeshDescriptor({
+            meshId,
+            name: meshName,
+            bootstrapPeers: endpoints,
+            relayEndpoints: options.relayEndpoints || [],
+            stunServers: options.stunServers || [],
+            privacyMinPreset: options.privacyPreset || this.privacyPreset,
+            policy: options.policy || { maxMemoryMb: this.guardrails.maxMemoryMb },
+            organizerPublicKey: this.crypto.identityPublicKeyHex,
+            organizerPrivateKey: this.crypto.identityPrivateKey,
+            ttlMs
+          })
+        : null;
+      const svg = typeof inviteMod.renderInviteSvgCard === 'function'
+        ? inviteMod.renderInviteSvgCard(uri, meshName)
+        : '';
+      return { meshId, meshName, uri, descriptor, svg };
+    }
+
+    const params = new URLSearchParams({
+      mesh: meshId,
+      name: meshName,
+      priv: options.privacyPreset || this.privacyPreset,
+      pk: this.crypto.identityPublicKeyHex || ''
+    });
+    if (endpoints.length > 0) params.set('ep', endpoints[0]);
+    const uri = `openside://v1/join?${params.toString()}`;
+    return { meshId, meshName, uri, descriptor: null, svg: '' };
+  }
+
+  async joinMesh(uriOrDescriptor, options = {}) {
+    const inviteMod = tryRequireOptional('./transport/invite');
+    let parsed;
+
+    if (typeof uriOrDescriptor === 'string') {
+      const trimmed = uriOrDescriptor.trim();
+      if (trimmed.startsWith('{')) {
+        uriOrDescriptor = JSON.parse(trimmed);
+      } else if (inviteMod && typeof inviteMod.verifyInviteUri === 'function') {
+        const res = inviteMod.verifyInviteUri(trimmed, { now: options.now });
+        if (!res || res.valid === false) {
+          throw new Error(res?.error || 'Invalid or expired openside:// invite URI');
+        }
+        parsed = res.data || (typeof inviteMod.parseInviteUri === 'function' ? inviteMod.parseInviteUri(trimmed) : null);
+      } else {
+        if (!trimmed.startsWith('openside://')) {
+          throw new TypeError('Invalid invite URI: must start with openside://');
+        }
+        const u = new URL(trimmed);
+        parsed = {
+          meshId: u.searchParams.get('mesh') || u.searchParams.get('xt') || 'mesh',
+          meshName: u.searchParams.get('name') || u.searchParams.get('dn') || 'Open-Side Mesh',
+          privacyPreset: u.searchParams.get('priv') || u.searchParams.get('mode') || 'balanced',
+          endpoints: u.searchParams.getAll('ep'),
+          publicKey: u.searchParams.get('pk') || null
+        };
+      }
+    }
+
+    if (!parsed && uriOrDescriptor && typeof uriOrDescriptor === 'object') {
+      if (inviteMod && typeof inviteMod.verifyMeshDescriptor === 'function') {
+        const res = inviteMod.verifyMeshDescriptor(uriOrDescriptor, { now: options.now });
+        if (!res || res.valid === false) {
+          throw new Error(res?.error || 'Invalid or expired .osmesh descriptor');
+        }
+      }
+      parsed = {
+        meshId: uriOrDescriptor.meshId || 'mesh',
+        meshName: uriOrDescriptor.name || uriOrDescriptor.meshName || 'Open-Side Mesh',
+        privacyPreset: uriOrDescriptor.privacyMinPreset || uriOrDescriptor.privacyPreset || 'balanced',
+        endpoints: uriOrDescriptor.bootstrapPeers || uriOrDescriptor.endpoints || [],
+        publicKey: uriOrDescriptor.organizerPublicKey || uriOrDescriptor.publicKey || null
+      };
+    }
+
+    if (!parsed) {
+      throw new TypeError('joinMesh requires an openside:// URI string or .osmesh descriptor object');
+    }
+
+    const joinedInfo = {
+      meshId: parsed.meshId,
+      meshName: parsed.meshName || 'Open-Side Mesh',
+      privacyPreset: parsed.privacyPreset || this.privacyPreset,
+      endpoints: Array.isArray(parsed.endpoints) ? parsed.endpoints : [],
+      joinedAt: new Date().toISOString()
+    };
+    this._joinedMeshes.push(joinedInfo);
+    if (this._joinedMeshes.length > 32) this._joinedMeshes.shift();
+    this.emit('meshJoined', joinedInfo);
+    return joinedInfo;
+  }
+
+  async emergencyKill() {
+    this.pause();
+    for (const [id, wl] of this._workloads.entries()) {
+      if (!wl.settled) {
+        this._failWorkload(wl, 'CANCELLED', 'EMERGENCY_KILL', `Workload ${id} halted by emergency kill switch`);
+      }
+    }
+    if (this.sandbox && typeof this.sandbox.terminateAllWorkers === 'function') {
+      try { await this.sandbox.terminateAllWorkers(); } catch {}
+    }
+    for (const w of this._localWorkers.values()) {
+      if (w.sandbox && typeof w.sandbox.terminateAllWorkers === 'function') {
+        try { await w.sandbox.terminateAllWorkers(); } catch {}
+      }
+    }
+    this.emit('killed', { nodeId: this.nodeId });
+    return true;
   }
 
   /**
@@ -659,7 +956,11 @@ class ComputeSea extends EventEmitter {
         }
 
         const execResult = await this._runSandboxExecution(workerSandbox, shard, payload.execOptions || {});
-        const proofOfCompute = workerCrypto.signProofOfCompute(shard.shardId, execResult.output);
+        const workerPocSecret = (typeof workerP2P.getSessionKey === 'function' ? workerP2P.getSessionKey(requesterId, payload.epoch) : null) ||
+          (payload.requesterPublicKey && typeof workerCrypto.deriveSessionKey === 'function'
+            ? workerCrypto.deriveSessionKey(payload.requesterPublicKey, { epoch: payload.epoch ?? 1 })
+            : this._internalPocSecret);
+        const proofOfCompute = workerCrypto.signProofOfCompute(shard.shardId, execResult.output, workerPocSecret);
 
         await workerP2P.sendEncryptedMessage(requesterId, 'SHARD_RESULT', {
           dispatchId: payload.dispatchId,
@@ -999,6 +1300,14 @@ class ComputeSea extends EventEmitter {
         workloadId: null
       };
     }
+    if (this._paused) {
+      return {
+        status: 'REJECTED',
+        reason: 'COMPUTE_SEA_PAUSED',
+        error: 'ComputeSea node is paused',
+        workloadId: null
+      };
+    }
 
     if (options.shardTimeoutMs !== undefined && (!Number.isFinite(options.shardTimeoutMs) || options.shardTimeoutMs <= 0)) {
       throw new RangeError('Invalid shardTimeoutMs: must be a positive finite number');
@@ -1231,9 +1540,6 @@ class ComputeSea extends EventEmitter {
         `Workload ${workloadId} exceeded deadline (${deadlineMs}ms) with ${workload.results.size}/${partitions.length} shards completed`
       );
     }, deadlineMs);
-    if (typeof workload.deadlineTimer.unref === 'function') {
-      workload.deadlineTimer.unref();
-    }
     if (typeof workload.deadlineTimer.unref === 'function') {
       workload.deadlineTimer.unref();
     }
@@ -1547,6 +1853,11 @@ class ComputeSea extends EventEmitter {
           resultOutput = resPayload.output;
           executionTimeMs = resPayload.executionTimeMs;
           proofOfCompute = resPayload.proofOfCompute;
+          try {
+            pocSecret = this.getSessionKey(peer.nodeId, peer.publicKey, this.sessionEpoch);
+          } catch {
+            pocSecret = this._internalPocSecret;
+          }
         }
       } else {
         // In-process cryptographic loopback worker path (ECDH + HKDF-SHA512 + AES-256-GCM + AAD + Anti-Replay)
@@ -1670,8 +1981,8 @@ class ComputeSea extends EventEmitter {
           if (!isOwnAttempt()) return;
           resultOutput = execRes.output;
           executionTimeMs = execRes.executionTimeMs;
-          proofOfCompute = lbCrypto.signProofOfCompute(decryptedShard.shardId, resultOutput, peer.publicKey);
-          pocSecret = peer.publicKey;
+          proofOfCompute = lbCrypto.signProofOfCompute(decryptedShard.shardId, resultOutput, lbSessKey);
+          pocSecret = coordSessKey;
         }
       }
 
@@ -1884,11 +2195,6 @@ class ComputeSea extends EventEmitter {
   cancelWorkload(workloadId, reason = 'WORKLOAD_CANCELLED') {
     const workload = this._workloads.get(workloadId);
     if (!workload || workload.settled) return false;
-    if (this.sandbox && typeof this.sandbox.terminateAllWorkers === 'function') {
-      try {
-        this.sandbox.terminateAllWorkers();
-      } catch {}
-    }
     this._failWorkload(workload, 'CANCELLED', reason, `Workload ${workloadId} cancelled (${reason})`);
     return true;
   }
@@ -1918,6 +2224,7 @@ class ComputeSea extends EventEmitter {
   /**
    * Graceful Teardown:
    * Drains active shards within a grace period before closing sockets and terminating workers.
+   * Coalesces concurrent teardown invocations into one single promise.
    * @param {number} [gracePeriodMs]
    * @param {string} [signal]
    * @returns {Promise<{ drained: boolean, remainingShards: number }>}
@@ -1926,26 +2233,34 @@ class ComputeSea extends EventEmitter {
     if (this._closed) {
       return { drained: true, remainingShards: 0 };
     }
-    this._closing = true;
-    this.emit('teardownStart', { signal, gracePeriodMs });
-
-    // 1. Drain active shards within grace period
-    const startTime = Date.now();
-    let remaining = this.router.inFlightShards.size;
-
-    while (remaining > 0 && Date.now() - startTime < gracePeriodMs) {
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      remaining = this.router.inFlightShards.size;
+    if (this._teardownPromise) {
+      return this._teardownPromise;
     }
 
-    const drained = remaining === 0;
-    this.emit('teardownDrained', { drained, remainingShards: remaining });
+    this._teardownPromise = (async () => {
+      this._closing = true;
+      this.emit('teardownStart', { signal, gracePeriodMs });
 
-    // 2. Close sea, sockets, and terminate workers
-    await this.close();
+      // 1. Drain active shards within grace period
+      const startTime = Date.now();
+      let remaining = this.router.inFlightShards.size;
 
-    this.emit('teardownComplete', { drained, signal });
-    return { drained, remainingShards: remaining };
+      while (remaining > 0 && Date.now() - startTime < gracePeriodMs) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        remaining = this.router.inFlightShards.size;
+      }
+
+      const drained = remaining === 0;
+      this.emit('teardownDrained', { drained, remainingShards: remaining });
+
+      // 2. Close sea, sockets, and terminate workers
+      await this.close();
+
+      this.emit('teardownComplete', { drained, signal });
+      return { drained, remainingShards: remaining };
+    })();
+
+    return this._teardownPromise;
   }
 
   async close() {
@@ -2027,7 +2342,10 @@ function runProtocolSimulation() {
     const packet = coordinator.encryptShard(task, coordKey);
     const decrypted = workerNode.decryptShard(packet, workerKey);
     const res = sandbox.executeIsolatedShard(decrypted);
-    const sig = workerNode.signProofOfCompute(task.shardId, res.output);
+    const sig = workerNode.signProofOfCompute(task.shardId, res.output, workerKey);
+    if (!coordinator.verifyProofOfCompute(task.shardId, res.output, sig, coordKey)) {
+      throw new Error(`Protocol simulation PoC verification failed for ${task.shardId}`);
+    }
     console.log(`[OK] Task Partition ${task.shardId.slice(0, 8)} -> Output: ${JSON.stringify(res.output)} | Proof: ${sig.slice(0, 12)}...`);
   }
   return { ok: true, telemetry, shardCount: tasks.length };
@@ -2147,9 +2465,12 @@ if (require.main === module) {
 }
 
 const { OpenSideGateway } = require('./gateway');
+const { OpenSideUI } = require('./ui');
 const { CheckpointManager } = require('./checkpoint');
 const { KademliaDHT, RoutingTable, KBucket, xorDistance } = require('./dht');
 const { WasmEngine, isValidWasmHeader, createMinimalAddWasm } = require('./wasm');
+const configModule = require('./config');
+const inviteModule = tryRequireOptional('./transport/invite');
 const {
   WebSocketConnection,
   WebSocketServer,
@@ -2175,6 +2496,7 @@ module.exports = {
   ComputeSea,
   OpenSideProtocol,
   OpenSideGateway,
+  OpenSideUI,
   CheckpointManager,
   KademliaDHT,
   RoutingTable,
@@ -2183,6 +2505,12 @@ module.exports = {
   WasmEngine,
   isValidWasmHeader,
   createMinimalAddWasm,
+  PRIVACY_PRESETS,
+  getPrivacyPreset: configModule.getPrivacyPreset,
+  loadConfig: configModule.loadConfig,
+  saveConfig: configModule.saveConfig,
+  resolveStatePaths: configModule.resolveStatePaths,
+  ...(inviteModule || {}),
   WebSocketConnection,
   WebSocketServer,
   WebSocketClient,

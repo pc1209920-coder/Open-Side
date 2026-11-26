@@ -1,119 +1,59 @@
-# Contributing to Open-Side Protocol 🌐
+# Contributing to Open-Side Protocol
 
-Thank you for your interest in contributing to **Open-Side**! We are building the **Single Compute Sea** universal protocol standard: a hardware-agnostic, zero-dependency decentralized peer-to-peer compute backbone that pools idle standby hardware into a zero-trust, encrypted execution mesh.
+Thank you for contributing to **Open-Side** (`open-side-protocol`), implementing the **Single Compute Sea (SCS-001)** decentralized compute standard.
 
----
+## Core Engineering Invariants
 
-## 🧭 Core Architectural Philosophy
+1. **Zero External Dependencies**: Both `dependencies` and `devDependencies` in `package.json` MUST remain empty (`{}`). Use only native `node:*` core modules.
+2. **Fail-Closed Security & Privacy**: Never accept public keys as HMAC secrets, never expose wildcard `*` CORS by default on local HTTP surfaces, and always quantize public peer telemetry.
+3. **TypeScript Parity**: Every exported symbol and public class method must stay synchronized with `types/index.d.ts` (`npm run test:types` verifies this automatically).
+4. **Clean State Paths**: Store runtime state, PID files, and logs in the OS AppData directory (`src/config.js` `resolveStatePaths()`), never in `process.cwd()`.
 
-Before contributing code, please review our foundational design invariants:
+## Developer Setup & Verification
 
-1. **Zero External Dependencies (Strict Invariant)**:
-   - The repository maintains zero runtime and development dependencies (`dependencies: {}`, `devDependencies: {}`).
-   - All capabilities are implemented strictly using native Node.js core modules (`node:crypto`, `node:vm`, `node:worker_threads`, `node:net`, `node:os`, `node:events`, `node:v8`, `node:http`, `node:dgram`, `node:cluster`, `node:test`, `node:assert`).
-   - PRs introducing third-party npm packages will be rejected.
-2. **Fail-Closed Security Gating**:
-   - Host CPU load above 25% or free memory below 10% must shed or queue execution. Compute must never degrade workstation usability.
-   - Any cryptographic verification failure (GCM tag, replay sequence, timestamp drift > 60s) must fail-closed.
-3. **Elephant-Goldfish Model (EGM) Compliance**:
-   - All modules and directories maintain explicit contract specifications (`interfaces`, `invariants`, `side effects`, `verification commands`).
-   - See [`docs/designs/architecture.md`](docs/designs/architecture.md) for the complete protocol design specification.
-4. **First-Class Developer Ergonomics**:
-   - Changes to exported APIs must be mirrored in TypeScript definitions (`types/index.d.ts`).
-
----
-
-## 🛠️ Developer Setup & Commands
-
-### 1. Prerequisites
-- **Node.js**: `>= 18.0.0` (LTS versions 18, 20, or 22 recommended).
-- **Git**
-
-### 2. Getting Started
 ```sh
-# Clone the repository
 git clone https://github.com/pc1209920-coder/Open-Side.git
 cd Open-Side
 
-# Inspect local device telemetry and node identity via CLI
-npm run cli -- info
-
-# Run the end-to-end Single Compute Sea protocol simulation
-npm start
-
-# Run the full test suite (466 tests across 42 suites)
-npm test
-
-# Run syntax check across all source files and CLI binary
-npm run check
-
-# Verify zero external dependencies
-npm run verify:deps
-
-# Verify TypeScript type definitions
-npm run test:types
+npm run verify:deps   # Confirm 0 external packages
+npm run check         # Syntax check across src/ and bin/
+npm run test:types    # Verify runtime exports match types/index.d.ts
+npm test              # Run native node:test suite
+npm run doctor        # Verify environment and sandbox health
 ```
 
----
+## Repository Structure
 
-## 📂 Repository Layout
-
-```
-REPO/
-├── bin/
-│   └── open-side.js               # Universal zero-dependency CLI executable
-├── docs/
-│   └── designs/
-│       ├── SITEMAP.md             # EGM design artifacts index
-│       ├── architecture.md        # Single Compute Sea formal EGM specification
-│       └── cli-and-types.md       # CLI and TypeScript type system design spec
+```text
+Open-Side/
+├── bin/open-side.js             # Zero-dep CLI (up, ui, invite, join, daemon, gateway, doctor)
 ├── src/
-│   ├── README.md                  # Hay Blueprint (contract rollup across all modules)
-│   ├── index.js                   # ComputeSea facade, protocol orchestrator
-│   ├── crypto.js                  # MeshCryptoEngine (ECDH, HKDF-SHA512, AES-256-GCM)
-│   ├── router.js                  # GridRouter (telemetry gating, 2-of-3 consensus, tiering)
-│   ├── sandbox.js                 # StandbySandbox (V8 VM, worker pool, AST token scanner)
-│   ├── node.js                    # P2PNode (TCP/IPC binary wire transport, streams)
-│   ├── ledger.js                  # ProofOfComputeLedger (micro-credits, double-spend guards)
-│   ├── checkpoint.js              # CheckpointManager (V8 structured state snapshots)
-│   ├── dht.js                     # KademliaDHT (160-bit XOR metric, routing table)
-│   ├── wasm.js                    # WasmEngine (sandboxed WebAssembly execution)
-│   ├── daemon.js                  # OpenSideDaemon (multi-process cluster orchestrator)
-│   ├── gateway.js                 # OpenSideGateway (OpenAI & Anthropic HTTP API gateway)
+│   ├── index.js                 # ComputeSea orchestrator & public exports
+│   ├── config.js                # Privacy Shield presets, guardrails, OS AppData paths
+│   ├── ui.js                    # Local Web Control Center (127.0.0.1 HTTP + SSE)
+│   ├── daemon.js                # Multi-process cluster daemon & local IPC control
+│   ├── gateway.js               # OpenAI / Anthropic compatible HTTP gateway
+│   ├── crypto.js                # ECDH/X25519, Ed25519, HKDF-SHA512, AES-256-GCM, PoC
+│   ├── router.js                # Telemetry load shedding, tiering, consensus
+│   ├── sandbox.js               # V8 VM isolation, AST validator, StandbyWorkerPool
+│   ├── wasm.js                  # Bounded WebAssembly sandbox engine
+│   ├── ledger.js                # Micro-credit Proof-of-Compute ledger
+│   ├── checkpoint.js            # Resumable state snapshots
+│   ├── dht.js                   # 160-bit Kademlia DHT
+│   ├── node.js                  # Binary framing & multiplexed P2P transport
 │   └── transport/
-│       ├── README.md              # Peanuts Contract (leaf transport documentation)
-│       ├── nat.js                 # RFC 5389 STUN client and UDP hole puncher
-│       └── websocket.js           # RFC 6455 WebSocket client/server framing
-├── test/
-│   ├── README.md                  # Test Harness Blueprint & coverage matrix
-│   └── *.test.js                  # 16 test files covering 466 protocol assertions
-├── types/
-│   └── index.d.ts                 # Full TypeScript declarations
-└── _agents/
-    └── skills/
-        └── open-side-elephant/    # EGM project context skill for AI agents
+│       ├── nat.js               # RFC 5389 STUN & UDP hole punching
+│       ├── websocket.js         # RFC 6455 WebSocket transport
+│       └── invite.js            # Signed openside:// URIs & .osmesh descriptors
+├── test/                        # Native node:test suites
+├── types/index.d.ts             # TypeScript declarations
+└── docs/
+    ├── specs/SCS-001-protocol.md
+    ├── designs/
+    └── reports/
 ```
 
----
-
-## 🧪 Testing Guidelines
-
-1. **Test Runner**: We use the native Node.js test runner (`node:test`, `node:assert`).
-2. **Deterministic & Isolated**:
-   - Tests must bind ephemeral ports (`port: 0`) or mock sockets.
-   - Clean up all sockets, listeners, timers, and workers in `t.after()` or `finally` blocks.
-3. **Adversarial & Edge Cases**:
-   - When adding features, include edge cases: malformed packets, corrupted MAC tags, duplicate nonces, infinite loop timeouts, and prototype pollution attempts.
-
----
-
-## 📋 Pull Request Checklist
-
-Before submitting a Pull Request, please ensure:
-
-- [ ] All 466+ tests pass cleanly: `npm test`.
-- [ ] Syntax check passes across all `src` and `bin` files: `npm run check`.
-- [ ] Zero external dependencies verified: `npm run verify:deps`.
-- [ ] TypeScript declarations updated and verified: `npm run test:types`.
-- [ ] Code adheres to the fail-closed security invariants and clean Node.js coding style.
-- [ ] Any architectural changes are documented in `src/README.md` and `docs/designs/`.
+## Pull Request Checklist
+- [ ] `npm run check`, `npm run verify:deps`, `npm run test:types`, and `npm test` all pass.
+- [ ] No external dependencies introduced.
+- [ ] New CLI flags, config presets, or API surfaces are reflected in `types/index.d.ts` and `docs/`.

@@ -1,9 +1,19 @@
+# Agent & workspace tooling
+_agents/
 .agents/
 open_side_project_context.md
+
+# Runtime logs, PID files & local state
 *.log
 *.pid
+*.sock
+.openside/
+
+# OS & editor artifacts
 .DS_Store
 Thumbs.db
+
+# Node / coverage
 node_modules/
 npm-debug.log*
 yarn-debug.log*

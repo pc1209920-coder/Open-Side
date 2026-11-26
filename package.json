@@ -1,7 +1,7 @@
 {
   "name": "open-side-protocol",
-  "version": "0.9.1-beta",
-  "description": "Hardware-agnostic, zero-dependency decentralized P2P standby compute grid (Single Compute Sea protocol) pooling idle hardware for distributed task execution.",
+  "version": "1.0.0",
+  "description": "Hardware-agnostic, zero-dependency decentralized P2P standby compute grid (Single Compute Sea protocol) with local Web Control Center, Privacy Shield presets, and openside:// invite links.",
   "main": "src/index.js",
   "types": "types/index.d.ts",
   "bin": {
@@ -19,12 +19,17 @@
     "src",
     "bin",
     "types",
+    "docs",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE",
     "SECURITY.md",
     "ROADMAP.md"
   ],
   "scripts": {
+    "up": "node bin/open-side.js up",
+    "ui": "node bin/open-side.js ui",
+    "doctor": "node bin/open-side.js doctor",
     "start": "node src/index.js",
     "cli": "node bin/open-side.js",
     "daemon": "node src/daemon.js",
@@ -33,7 +38,7 @@
     "verify:deps": "node -e \"const pkg = require('./package.json'); if (Object.keys(pkg.dependencies || {}).length || Object.keys(pkg.devDependencies || {}).length) process.exit(1); console.log('Zero dependencies verified.');\"",
     "test": "node --test",
     "test:ci": "node --test --test-concurrency=1",
-    "test:types": "node -e \"const fs = require('fs'); if (!fs.existsSync('types/index.d.ts')) process.exit(1); console.log('TypeScript declarations verified.');\""
+    "test:types": "node -e \"const fs = require('fs'), assert = require('assert'); const dts = fs.readFileSync('types/index.d.ts', 'utf8'); const idx = require('./src/index.js'); const { OpenSideDaemon } = require('./src/daemon.js'); const { OpenSideUI } = require('./src/ui.js'); const cfg = require('./src/config.js'); const targets = { ...idx, OpenSideDaemon, OpenSideUI, ...cfg }; for (const [name, val] of Object.entries(targets)) { const re = new RegExp('\\\\b(class|function|const)\\\\s+' + name + '\\\\b'); assert.ok(re.test(dts), 'Missing export declaration in types/index.d.ts: ' + name); if (typeof val === 'function' && val.prototype && /^class\\s/.test(val.toString())) { for (const m of Object.getOwnPropertyNames(val.prototype)) { if (m === 'constructor' || m.startsWith('_')) continue; assert.ok(new RegExp('\\\\b' + m + '\\\\s*[:(]').test(dts), 'Missing member ' + name + '.' + m + ' in types/index.d.ts'); } } } console.log('TypeScript declarations verified against runtime exports.');\""
   },
   "repository": {
     "type": "git",
