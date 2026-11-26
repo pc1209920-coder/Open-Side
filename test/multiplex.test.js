@@ -323,9 +323,13 @@ test('Stream Multiplexing - Corrupted structured message payload falls back to r
       });
     });
 
-    // Manually encode a STREAM_FLAG_MSG with corrupt payload bytes
-    const frame = P2PNode.encodeStreamFrame(301, corruptBytes, STREAM_FLAG_MSG);
-    stream.socket.write(frame);
+    // Send encrypted STREAM_FLAG_MSG carrying non-JSON corrupt payload bytes
+    await nodeB.sendEncryptedMessage(nodeA.nodeId, 'STREAM_FRAME', {
+      streamId: 301,
+      flags: STREAM_FLAG_MSG,
+      format: 'raw',
+      dataB64: corruptBytes.toString('base64')
+    });
 
     const received = await receivedPromise;
     assert.ok(Buffer.isBuffer(received));

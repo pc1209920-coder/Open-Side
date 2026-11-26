@@ -983,7 +983,7 @@ describe('Milestone 5 (F26): Length-Prefixed Wire Framing Resilience', () => {
           sock.write(Buffer.concat([hdr, garbage]));
           await closeP;
           assert.strictEqual(sock.destroyed, true);
-          assert.ok(wireErrors.some((e) => e.code === 'ERR_INVALID_WIRE_JSON'));
+          assert.ok(wireErrors.some((e) => e.code === 'ERR_PREAUTH_V8_REJECTED' || e.code === 'ERR_INVALID_WIRE_JSON'));
         } finally {
           if (!sock.destroyed) sock.destroy();
         }
@@ -1272,13 +1272,19 @@ describe('Milestone 5 (F27): Live 2-Way Ephemeral ECDH + HKDF-SHA512 Handshake &
       assert.strictEqual(staleSock.destroyed, true);
 
       // Replayed HANDSHAKE frame (same nodeId + nonce)
+      const hsNow = Date.now();
+      const hsNonce = 'n-replay-hs';
+      const hsTranscript = `${tempEngine.nodeId}:${tempEngine.publicKey}:${tempEngine.identityPublicKeyHex}::1:${hsNow}:${hsNonce}`;
       const hsFrame = P2PNode.encodeFrame({
         type: 'HANDSHAKE',
         nodeId: tempEngine.nodeId,
         publicKey: tempEngine.publicKey,
+        identityPublicKey: tempEngine.identityPublicKeyHex,
+        ephemeralX25519PublicKey: '',
         epoch: 1,
-        timestamp: Date.now(),
-        nonce: 'n-replay-hs'
+        timestamp: hsNow,
+        nonce: hsNonce,
+        signature: tempEngine.signAttestation(hsTranscript)
       });
       const sockFirst = await connectRawSocket(pair.endpoint);
       rawSockets.push(sockFirst);

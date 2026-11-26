@@ -313,7 +313,7 @@ test('Part 3: Drop-in AI/Agent HTTP Gateway (/v1/chat/completions, /v1/embedding
     assert.strictEqual(healthRes.statusCode, 200);
     assert.strictEqual(healthRes.body.status, 'ok');
     assert.strictEqual(healthRes.body.protocol, 'open-side-protocol');
-    assert.ok(healthRes.body.version.includes('0.9.1-beta'));
+    assert.strictEqual(healthRes.body.version, require('../package.json').version);
 
     // 2. GET /v1/models (OpenAI compatibility)
     const modelsRes = await httpRequest(ipcPath, 'GET', '/v1/models');
@@ -396,12 +396,30 @@ test('Part 3.1: AI Gateway Anthropic /v1/messages, SSE streaming, and CORS prefl
   await gateway.listen(ipcPath);
 
   try {
-    // 1. CORS Preflight (OPTIONS)
+    // 1. CORS Preflight (OPTIONS): no wildcard '*' by default; explicit allowedOrigins echoes matching origin
     const corsRes = await httpRequest(ipcPath, 'OPTIONS', '/v1/chat/completions');
     assert.strictEqual(corsRes.statusCode, 204);
-    assert.strictEqual(corsRes.headers['access-control-allow-origin'], '*');
+    assert.strictEqual(corsRes.headers['access-control-allow-origin'], undefined);
     assert.ok(corsRes.headers['access-control-allow-methods'].includes('POST'));
     assert.ok(corsRes.headers['access-control-allow-headers'].includes('Authorization'));
+
+    const corsAllowedPath = makeUniqueIpcPath('ai-cors-allowed');
+    const corsGateway = new OpenSideGateway({ allowedOrigins: ['http://localhost:3000'] });
+    await corsGateway.listen(corsAllowedPath);
+    try {
+      const allowedPreflight = await httpRequest(corsAllowedPath, 'OPTIONS', '/v1/chat/completions', null, {
+        Origin: 'http://localhost:3000'
+      });
+      assert.strictEqual(allowedPreflight.statusCode, 204);
+      assert.strictEqual(allowedPreflight.headers['access-control-allow-origin'], 'http://localhost:3000');
+
+      const blockedPreflight = await httpRequest(corsAllowedPath, 'OPTIONS', '/v1/chat/completions', null, {
+        Origin: 'https://evil.example'
+      });
+      assert.strictEqual(blockedPreflight.headers['access-control-allow-origin'], undefined);
+    } finally {
+      await corsGateway.close();
+    }
 
     // 2. Anthropic Messages (/v1/messages) non-streaming
     const anthRes = await httpRequest(ipcPath, 'POST', '/v1/messages', {

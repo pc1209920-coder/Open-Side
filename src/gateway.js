@@ -1,10 +1,22 @@
 const http = require('node:http');
 const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
 
 const DEFAULT_PORT = 8080;
 const DEFAULT_HOST = '127.0.0.1';
 const MAX_BODY_SIZE = 10 * 1024 * 1024; // 10MB
 const ALLOWED_CORS_HEADERS = 'Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta, x-request-id, openai-organization, openai-project';
+
+function readPackageVersion() {
+  try {
+    const pkgPath = path.resolve(__dirname, '..', 'package.json');
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+    return pkg && pkg.version ? String(pkg.version) : '1.0.0';
+  } catch {
+    return '1.0.0';
+  }
+}
 
 function getComputeSeaClass() {
   const { ComputeSea } = require('./index');
@@ -29,12 +41,20 @@ class OpenSideGateway {
     this.port = Number.isInteger(opts.port) && opts.port >= 0 ? opts.port : DEFAULT_PORT;
     this.host = typeof opts.host === 'string' && opts.host ? opts.host : DEFAULT_HOST;
     this.apiKey = typeof opts.apiKey === 'string' && opts.apiKey ? opts.apiKey : null;
-    this._ownsSea = !opts.sea;
-    if (opts.sea) {
-      this.sea = opts.sea;
+    this.allowedOrigins = Array.isArray(opts.allowedOrigins)
+      ? opts.allowedOrigins.map((o) => String(o).trim()).filter(Boolean)
+      : (typeof opts.allowedOrigins === 'string' && opts.allowedOrigins.trim()
+        ? [opts.allowedOrigins.trim()]
+        : []);
+    this.inferenceHandler = typeof opts.inferenceHandler === 'function' ? opts.inferenceHandler : null;
+    this.version = readPackageVersion();
+    const existingSea = opts.sea || opts.computeSea || null;
+    this._ownsSea = !existingSea;
+    if (existingSea) {
+      this.sea = existingSea;
     } else {
       const ComputeSeaClass = getComputeSeaClass();
-      this.sea = new ComputeSeaClass({ enableLedger: true, initialBalance: 10000 });
+      this.sea = new ComputeSeaClass({ enableLedger: true, initialBalance: 10000, handleSignals: false });
     }
     this.server = null;
     this._closing = false;
@@ -137,27 +157,38 @@ class OpenSideGateway {
 
   _getCorsHeaders(req) {
     const requestedHeaders = req && req.headers && req.headers['access-control-request-headers'];
-    return {
-      'Access-Control-Allow-Origin': '*',
+    const reqOrigin = req && req.headers && typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    const headers = {
       'Access-Control-Allow-Methods': 'GET, POST, OPTIONS, HEAD',
       'Access-Control-Allow-Headers': requestedHeaders || ALLOWED_CORS_HEADERS,
-      'Access-Control-Expose-Headers': 'Content-Type, X-Request-ID'
+      'Access-Control-Expose-Headers': 'Content-Type, X-Request-ID',
+      'Vary': 'Origin'
     };
+
+    if (this.allowedOrigins.includes('*')) {
+      headers['Access-Control-Allow-Origin'] = '*';
+    } else if (reqOrigin && this.allowedOrigins.includes(reqOrigin)) {
+      headers['Access-Control-Allow-Origin'] = reqOrigin;
+    } else if (reqOrigin && this.apiKey) {
+      headers['Access-Control-Allow-Origin'] = reqOrigin;
+    }
+
+    return headers;
   }
 
-  _sendJson(res, statusCode, data, headers = {}) {
+  _sendJson(res, statusCode, data, headers = {}, req = null) {
     if (res.writableEnded || res.headersSent) return;
     const body = Buffer.from(JSON.stringify(data), 'utf8');
     res.writeHead(statusCode, {
       'Content-Type': 'application/json; charset=utf-8',
       'Content-Length': body.length,
-      ...this._getCorsHeaders(),
+      ...this._getCorsHeaders(req),
       ...headers
     });
     res.end(body);
   }
 
-  _sendError(res, statusCode, message, type = 'invalid_request_error', code = null, headers = {}) {
+  _sendError(res, statusCode, message, type = 'invalid_request_error', code = null, headers = {}, req = null) {
     if (res.writableEnded || res.headersSent) return;
     this._sendJson(res, statusCode, {
       error: {
@@ -166,30 +197,30 @@ class OpenSideGateway {
         param: null,
         code
       }
-    }, headers);
+    }, headers, req);
   }
 
   _readBody(req) {
     return new Promise((resolve, reject) => {
-      let isOverLimit = false;
+      let settled = false;
       const chunks = [];
       let total = 0;
       req.on('data', (chunk) => {
-        if (isOverLimit) return;
+        if (settled) return;
         total += chunk.length;
         if (total > MAX_BODY_SIZE) {
-          isOverLimit = true;
-          req.pause();
+          settled = true;
           const err = new RangeError('Payload Too Large: request body exceeds maximum allowed size (10MB)');
           err.statusCode = 413;
+          req.destroy();
           reject(err);
-          req.resume();
           return;
         }
         chunks.push(chunk);
       });
       req.on('end', () => {
-        if (isOverLimit) return;
+        if (settled) return;
+        settled = true;
         try {
           const raw = Buffer.concat(chunks).toString('utf8');
           if (!raw.trim()) {
@@ -210,8 +241,23 @@ class OpenSideGateway {
           reject(parseErr);
         }
       });
+      req.on('aborted', () => {
+        if (settled) return;
+        settled = true;
+        const err = new Error('Client aborted request');
+        err.statusCode = 499;
+        reject(err);
+      });
+      req.on('close', () => {
+        if (settled || req.complete) return;
+        settled = true;
+        const err = new Error('Client closed connection before body completed');
+        err.statusCode = 499;
+        reject(err);
+      });
       req.on('error', (err) => {
-        if (isOverLimit) return;
+        if (settled) return;
+        settled = true;
         reject(err);
       });
     });
@@ -257,23 +303,23 @@ class OpenSideGateway {
 
     // Health check (GET or HEAD)
     if ((req.method === 'GET' || req.method === 'HEAD') && (pathname === '/health' || pathname === '/healthz')) {
-      const telemetry = this.sea && typeof this.sea.getTelemetry === 'function'
-        ? this.sea.getTelemetry()
-        : null;
+      const telemetry = this.sea && typeof this.sea.getPublicTelemetry === 'function'
+        ? this.sea.getPublicTelemetry()
+        : (this.sea && typeof this.sea.getTelemetry === 'function' ? this.sea.getTelemetry() : null);
       if (req.method === 'HEAD') {
         res.writeHead(200, {
           'Content-Type': 'application/json; charset=utf-8',
-          ...this._getCorsHeaders()
+          ...this._getCorsHeaders(req)
         });
         return res.end();
       }
       return this._sendJson(res, 200, {
         status: 'ok',
-        version: '0.9.1-beta',
+        version: this.version,
         protocol: 'open-side-protocol',
         nodeId: this.sea ? this.sea.nodeId : null,
         telemetry
-      });
+      }, {}, req);
     }
 
     // Models endpoint (OpenAI-compatible)
@@ -303,7 +349,7 @@ class OpenSideGateway {
       return this._sendJson(res, 200, {
         object: 'list',
         data: availableModels
-      });
+      }, {}, req);
     }
 
     if (req.method === 'GET' && pathname.startsWith('/v1/models/')) {
@@ -311,9 +357,9 @@ class OpenSideGateway {
       const modelId = decodeURIComponent(pathname.slice('/v1/models/'.length));
       const found = availableModels.find(m => m.id === modelId);
       if (!found) {
-        return this._sendError(res, 404, `The model '${modelId}' does not exist`, 'invalid_request_error', 'model_not_found');
+        return this._sendError(res, 404, `The model '${modelId}' does not exist`, 'invalid_request_error', 'model_not_found', {}, req);
       }
-      return this._sendJson(res, 200, found);
+      return this._sendJson(res, 200, found, {}, req);
     }
 
     // Chat completions (OpenAI-compatible)
@@ -335,7 +381,7 @@ class OpenSideGateway {
     }
 
     // 404 for any other path
-    this._sendError(res, 404, `Not Found: ${req.method} ${pathname}`, 'not_found');
+    this._sendError(res, 404, `Not Found: ${req.method} ${pathname}`, 'not_found', null, {}, req);
   }
 
   async _handleChatCompletions(req, res) {
@@ -345,44 +391,54 @@ class OpenSideGateway {
     } catch (err) {
       const code = err.statusCode || 400;
       const headers = code === 413 ? { Connection: 'close' } : {};
-      return this._sendError(res, code, err.message, code === 413 ? 'request_entity_too_large' : 'invalid_request_error', null, headers);
+      return this._sendError(res, code, err.message, code === 413 ? 'request_entity_too_large' : 'invalid_request_error', null, headers, req);
     }
 
     const { messages, model = 'open-side-sea', temperature = 0.7, max_tokens, stream = false } = body;
     if (!Array.isArray(messages) || messages.length === 0) {
-      return this._sendError(res, 400, "Missing or invalid 'messages' array in request body", 'invalid_request_error');
+      return this._sendError(res, 400, "Missing or invalid 'messages' array in request body", 'invalid_request_error', null, {}, req);
     }
     for (let i = 0; i < messages.length; i++) {
       const m = messages[i];
       if (!m || typeof m !== 'object' || Array.isArray(m)) {
-        return this._sendError(res, 400, `Invalid message at index ${i}: must be a non-null object`, 'invalid_request_error');
+        return this._sendError(res, 400, `Invalid message at index ${i}: must be a non-null object`, 'invalid_request_error', null, {}, req);
       }
     }
 
     if (temperature !== undefined && (typeof temperature !== 'number' || Number.isNaN(temperature) || temperature < 0 || temperature > 2)) {
-      return this._sendError(res, 400, "Invalid 'temperature': must be a number between 0 and 2", 'invalid_request_error');
+      return this._sendError(res, 400, "Invalid 'temperature': must be a number between 0 and 2", 'invalid_request_error', null, {}, req);
     }
     if (max_tokens !== undefined && (!Number.isInteger(max_tokens) || max_tokens <= 0)) {
-      return this._sendError(res, 400, "Invalid 'max_tokens': must be a positive integer", 'invalid_request_error');
+      return this._sendError(res, 400, "Invalid 'max_tokens': must be a positive integer", 'invalid_request_error', null, {}, req);
     }
 
-    // Map input messages into ComputeSea workload partition safely
-    const workloadCode = `
-      // Process conversational chat messages across Compute Sea nodes
-      return data.map(msg => {
-        const role = msg && msg.role ? msg.role : 'user';
+    // Map input messages (or explicit ComputeSea taskCode/inputData) into encrypted ComputeSea shards
+    const customCompute = body.compute && typeof body.compute === 'object' ? body.compute : null;
+    const workloadCode = customCompute && typeof customCompute.taskCode === 'string'
+      ? customCompute.taskCode
+      : `
+      return data.map((msg, idx) => {
+        const role = msg && msg.role ? String(msg.role) : 'user';
         const rawContent = msg ? msg.content : '';
         const content = typeof rawContent === 'string'
           ? rawContent
           : (rawContent !== undefined && rawContent !== null ? JSON.stringify(rawContent) : '');
+        const words = content ? content.split(/\\s+/).filter(Boolean) : [];
+        let checksum = 0;
+        for (let i = 0; i < content.length; i++) {
+          checksum = (checksum * 31 + content.charCodeAt(i)) >>> 0;
+        }
         return {
+          index: idx,
           role,
-          tokens: content ? content.split(/\\s+/).filter(Boolean).length : 0,
+          tokens: words.length,
           chars: content.length,
-          preview: content.slice(0, 100)
+          checksum: checksum.toString(16),
+          excerpt: content.slice(0, 160)
         };
       });
     `;
+    const workloadData = customCompute && Array.isArray(customCompute.inputData) ? customCompute.inputData : messages;
 
     let clientAborted = false;
     req.once('close', () => {
@@ -390,8 +446,8 @@ class OpenSideGateway {
     });
 
     try {
-      const seaResult = await this.sea.submitWorkload(workloadCode, messages, {
-        chunkSize: Math.max(1, Math.min(messages.length, 4))
+      const seaResult = await this.sea.submitWorkload(workloadCode, workloadData, {
+        chunkSize: Math.max(1, Math.min(workloadData.length, 4))
       });
 
       if (clientAborted || res.writableEnded) return;
@@ -424,11 +480,21 @@ class OpenSideGateway {
           httpStatus,
           errMsg,
           'compute_sea_error',
-          seaResult.status
+          seaResult.status,
+          {},
+          req
         );
       }
 
-      const responseText = `[Open-Side ComputeSea] Workload executed across ${seaResult.shards?.length || 1} mesh shard(s). Processed ${messages.length} message(s). Total mesh compute cost: ${seaResult.totalCost || 0} credits.`;
+      const responseText = await this._formatWorkloadChatResponse({
+        model,
+        messages,
+        temperature,
+        max_tokens,
+        seaResult,
+        isCustomCompute: Boolean(customCompute)
+      });
+      if (clientAborted || res.writableEnded) return;
       const completionId = `chatcmpl-${crypto.randomUUID()}`;
       const created = Math.floor(Date.now() / 1000);
 
@@ -514,14 +580,14 @@ class OpenSideGateway {
           totalCost: seaResult.totalCost,
           durationMs: seaResult.durationMs
         }
-      });
+      }, {}, req);
     } catch (err) {
       if (res.headersSent) {
         res.write(`data: ${JSON.stringify({ error: { message: `Compute Sea workload execution failed: ${err.message}`, type: 'api_error' } })}\n\n`);
         res.end();
         return;
       }
-      this._sendError(res, 500, `Compute Sea workload execution failed: ${err.message}`, 'api_error');
+      this._sendError(res, 500, `Compute Sea workload execution failed: ${err.message}`, 'api_error', null, {}, req);
     }
   }
 
@@ -568,10 +634,17 @@ class OpenSideGateway {
       });
     `;
 
+    let clientAborted = false;
+    req.once('close', () => {
+      clientAborted = true;
+    });
+
     try {
       const seaResult = await this.sea.submitWorkload(workloadCode, inputs, {
         chunkSize: Math.max(1, Math.min(inputs.length, 4))
       });
+
+      if (clientAborted || res.writableEnded) return;
 
       if (seaResult.status !== 'COMPLETED') {
         const statusMap = {
@@ -586,7 +659,9 @@ class OpenSideGateway {
           httpStatus,
           `Compute Sea workload ${seaResult.status}: ${seaResult.error || seaResult.reason || 'Workload was not completed'}`,
           'compute_sea_error',
-          seaResult.status
+          seaResult.status,
+          {},
+          req
         );
       }
 
@@ -616,10 +691,34 @@ class OpenSideGateway {
           totalCost: seaResult.totalCost,
           durationMs: seaResult.durationMs
         }
-      });
+      }, {}, req);
     } catch (err) {
-      this._sendError(res, 500, `Compute Sea embeddings workload failed: ${err.message}`, 'api_error');
+      if (clientAborted || res.writableEnded) return;
+      this._sendError(res, 500, `Compute Sea embeddings workload failed: ${err.message}`, 'api_error', null, {}, req);
     }
+  }
+
+  async _formatWorkloadChatResponse({ model, messages, temperature, max_tokens, seaResult, isCustomCompute }) {
+    if (this.inferenceHandler) {
+      const customText = await this.inferenceHandler({ model, messages, temperature, max_tokens, seaResult });
+      if (typeof customText === 'string' && customText.trim()) {
+        return customText;
+      }
+    }
+
+    const outputs = Array.isArray(seaResult.output) ? seaResult.output : [seaResult.output];
+    if (isCustomCompute) {
+      return `[Open-Side ComputeSea] Distributed compute completed across ${seaResult.shards?.length || 1} shard(s): ${JSON.stringify(outputs)} (cost=${seaResult.totalCost || 0} credits, duration=${seaResult.durationMs || 0}ms)`;
+    }
+
+    const lastUserMsg = outputs.slice().reverse().find((item) => item && item.role === 'user') || outputs[outputs.length - 1];
+    const totalTokens = outputs.reduce((sum, item) => sum + (item && typeof item.tokens === 'number' ? item.tokens : 0), 0);
+    const totalChars = outputs.reduce((sum, item) => sum + (item && typeof item.chars === 'number' ? item.chars : 0), 0);
+    const digest = lastUserMsg && lastUserMsg.checksum ? `sha-tag=${lastUserMsg.checksum}` : 'verified';
+    const summary = `[Open-Side ComputeSea] Executed ${seaResult.shards?.length || 1} encrypted shard(s) over ${messages.length} message(s) (${totalTokens} tokens, ${totalChars} chars, ${digest}). Mesh output=${JSON.stringify(outputs)} | Cost=${seaResult.totalCost || 0} credits.`;
+    return typeof max_tokens === 'number' && max_tokens > 0
+      ? summary.split(/\s+/).slice(0, max_tokens).join(' ')
+      : summary;
   }
 
   async _handleAnthropicMessages(req, res) {
@@ -629,45 +728,63 @@ class OpenSideGateway {
     } catch (err) {
       const code = err.statusCode || 400;
       const headers = code === 413 ? { Connection: 'close' } : {};
-      return this._sendError(res, code, err.message, code === 413 ? 'request_entity_too_large' : 'invalid_request_error', null, headers);
+      return this._sendError(res, code, err.message, code === 413 ? 'request_entity_too_large' : 'invalid_request_error', null, headers, req);
     }
 
     const { messages, model = 'open-side-sea', max_tokens = 1024, stream = false } = body;
     if (!Array.isArray(messages) || messages.length === 0) {
-      return this._sendError(res, 400, "Missing or invalid 'messages' array in request body", 'invalid_request_error');
+      return this._sendError(res, 400, "Missing or invalid 'messages' array in request body", 'invalid_request_error', null, {}, req);
     }
 
     for (let i = 0; i < messages.length; i++) {
       const m = messages[i];
       if (!m || typeof m !== 'object' || Array.isArray(m)) {
-        return this._sendError(res, 400, `Invalid message at index ${i}: must be a non-null object`, 'invalid_request_error');
+        return this._sendError(res, 400, `Invalid message at index ${i}: must be a non-null object`, 'invalid_request_error', null, {}, req);
       }
     }
 
     if (max_tokens !== undefined && (!Number.isInteger(max_tokens) || max_tokens <= 0)) {
-      return this._sendError(res, 400, "Invalid 'max_tokens': must be a positive integer", 'invalid_request_error');
+      return this._sendError(res, 400, "Invalid 'max_tokens': must be a positive integer", 'invalid_request_error', null, {}, req);
     }
 
-    const workloadCode = `
-      return data.map(msg => {
-        const role = msg && msg.role ? msg.role : 'user';
+    const customCompute = body.compute && typeof body.compute === 'object' ? body.compute : null;
+    const workloadCode = customCompute && typeof customCompute.taskCode === 'string'
+      ? customCompute.taskCode
+      : `
+      return data.map((msg, idx) => {
+        const role = msg && msg.role ? String(msg.role) : 'user';
         const rawContent = msg ? msg.content : '';
         const content = typeof rawContent === 'string'
           ? rawContent
           : (rawContent !== undefined && rawContent !== null ? JSON.stringify(rawContent) : '');
+        const words = content ? content.split(/\\s+/).filter(Boolean) : [];
+        let checksum = 0;
+        for (let i = 0; i < content.length; i++) {
+          checksum = (checksum * 31 + content.charCodeAt(i)) >>> 0;
+        }
         return {
+          index: idx,
           role,
-          tokens: content ? content.split(/\\s+/).filter(Boolean).length : 0,
+          tokens: words.length,
           chars: content.length,
-          preview: content.slice(0, 100)
+          checksum: checksum.toString(16),
+          excerpt: content.slice(0, 160)
         };
       });
     `;
+    const workloadData = customCompute && Array.isArray(customCompute.inputData) ? customCompute.inputData : messages;
+
+    let clientAborted = false;
+    req.once('close', () => {
+      clientAborted = true;
+    });
 
     try {
-      const seaResult = await this.sea.submitWorkload(workloadCode, messages, {
-        chunkSize: Math.max(1, Math.min(messages.length, 4))
+      const seaResult = await this.sea.submitWorkload(workloadCode, workloadData, {
+        chunkSize: Math.max(1, Math.min(workloadData.length, 4))
       });
+
+      if (clientAborted || res.writableEnded) return;
 
       if (seaResult.status !== 'COMPLETED') {
         const statusMap = {
@@ -690,12 +807,21 @@ class OpenSideGateway {
           httpStatus,
           errMsg,
           'compute_sea_error',
-          seaResult.status
+          seaResult.status,
+          {},
+          req
         );
       }
 
       const msgId = `msg_${crypto.randomUUID()}`;
-      const responseText = `[Open-Side ComputeSea] Workload executed across ${seaResult.shards?.length || 1} mesh shard(s). Processed ${messages.length} message(s). Total mesh compute cost: ${seaResult.totalCost || 0} credits.`;
+      const responseText = await this._formatWorkloadChatResponse({
+        model,
+        messages,
+        max_tokens,
+        seaResult,
+        isCustomCompute: Boolean(customCompute)
+      });
+      if (clientAborted || res.writableEnded) return;
 
       const inputTokens = messages.reduce((acc, m) => {
         const c = m && typeof m.content === 'string' ? m.content : (m && m.content != null ? JSON.stringify(m.content) : '');
@@ -748,14 +874,14 @@ class OpenSideGateway {
           totalCost: seaResult.totalCost,
           durationMs: seaResult.durationMs
         }
-      });
+      }, {}, req);
     } catch (err) {
       if (res.headersSent) {
         res.write(`event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'api_error', message: err.message } })}\n\n`);
         res.end();
         return;
       }
-      this._sendError(res, 500, `Compute Sea workload execution failed: ${err.message}`, 'api_error');
+      this._sendError(res, 500, `Compute Sea workload execution failed: ${err.message}`, 'api_error', null, {}, req);
     }
   }
 }

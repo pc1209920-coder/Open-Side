@@ -1,13 +1,32 @@
 'use strict';
 
 const cluster = require('node:cluster');
+const crypto = require('node:crypto');
+const net = require('node:net');
 const os = require('node:os');
 const fs = require('node:fs');
 const path = require('node:path');
 const EventEmitter = require('node:events');
 const { ComputeSea } = require('./index');
+const { MeshCryptoEngine } = require('./crypto');
 const { StandbySandbox } = require('./sandbox');
 const { OpenSideGateway } = require('./gateway');
+const { resolveStatePaths, ensureStateDir } = require('./config');
+
+function deriveControlSocketPath(pidFile, options = {}) {
+  if (typeof options.ctlSocketPath === 'string' && options.ctlSocketPath.trim()) {
+    return options.ctlSocketPath.trim();
+  }
+  if (options.pidFile) {
+    const absPid = path.resolve(options.pidFile);
+    if (process.platform === 'win32') {
+      const h = crypto.createHash('sha256').update(absPid).digest('hex').slice(0, 12);
+      return `\\\\.\\pipe\\openside-ctl-${h}`;
+    }
+    return `${absPid}.sock`;
+  }
+  return resolveStatePaths(options).ctlSocketPath;
+}
 
 /**
  * OpenSideDaemon - Headless service & multi-process cluster orchestrator
@@ -16,10 +35,13 @@ class OpenSideDaemon extends EventEmitter {
   constructor(options = {}) {
     super();
     this.options = options;
+    const statePaths = resolveStatePaths(options);
     this.isMaster = cluster.isPrimary !== undefined ? cluster.isPrimary : cluster.isMaster;
-    this.numWorkers = options.numWorkers || Math.max(1, os.cpus().length);
-    this.pidFile = options.pidFile || path.resolve(process.cwd(), 'open-side-daemon.pid');
+    const requestedWorkers = options.numWorkers !== undefined ? options.numWorkers : options.workers;
+    this.numWorkers = requestedWorkers || Math.max(1, os.cpus().length);
+    this.pidFile = options.pidFile || statePaths.pidFile;
     this.logFile = options.logFile || null;
+    this.ctlSocketPath = deriveControlSocketPath(this.pidFile, options);
     this.logStream = null;
 
     this.workers = new Map(); // workerId -> { worker, busy, activeTasks }
@@ -31,6 +53,7 @@ class OpenSideDaemon extends EventEmitter {
     this.stopping = false;
     this.sea = null;
     this.gateway = null;
+    this._ctlServer = null;
     this._exitHandler = null;
     this._processExitHook = null;
     this._crashTimestamps = [];
@@ -102,7 +125,17 @@ class OpenSideDaemon extends EventEmitter {
     try {
       const pidDir = path.dirname(this.pidFile);
       if (!fs.existsSync(pidDir)) {
-        fs.mkdirSync(pidDir, { recursive: true });
+        try {
+          fs.mkdirSync(pidDir, { recursive: true });
+        } catch (mkErr) {
+          if (!this.options.pidFile && (mkErr.code === 'EPERM' || mkErr.code === 'EACCES')) {
+            const fallbackDir = path.join(os.tmpdir(), 'open-side');
+            if (!fs.existsSync(fallbackDir)) fs.mkdirSync(fallbackDir, { recursive: true });
+            this.pidFile = path.join(fallbackDir, path.basename(this.pidFile));
+          } else {
+            throw mkErr;
+          }
+        }
       }
 
       // Check if existing daemon is alive
@@ -206,19 +239,47 @@ class OpenSideDaemon extends EventEmitter {
     }
 
     try {
+      // Start local IPC control server for cross-process CLI status/stop
+      if (this.options.enableControlServer !== false) {
+        await this._startControlServer();
+      }
+
       // Initialize coordinator ComputeSea & HTTP Gateway if enabled
       if (this.options.enableGateway) {
         this.sea = new ComputeSea({
-          coordinatorId: `daemon-coord-${process.pid}`,
-          enforceEscrow: true
+          nodeId: this.options.coordinatorId || `daemon-coord-${process.pid}`,
+          enableLedger: true,
+          initialBalance: this.options.initialBalance !== undefined ? this.options.initialBalance : 10000,
+          privacyPreset: this.options.privacyPreset || 'balanced',
+          handleSignals: false
+        });
+        const clusterPeerCrypto = new MeshCryptoEngine();
+        this.sea.registerPeer(clusterPeerCrypto.nodeId, clusterPeerCrypto.publicKey, {
+          standbyReady: true,
+          latencyMs: 2,
+          capacityScore: 500,
+          maxConcurrentShards: this.numWorkers,
+          executor: async ({ shard, sessionKey }) => {
+            const res = await this.dispatchClusterTask(shard.taskCode, shard.inputData, {
+              timeoutMs: this.options.taskTimeoutMs || 15000
+            });
+            return {
+              output: res.output,
+              executionTimeMs: res.executionTimeMs,
+              hmacSecret: sessionKey,
+              proofOfCompute: clusterPeerCrypto.signProofOfCompute(shard.shardId, res.output, sessionKey)
+            };
+          }
         });
         this.gateway = new OpenSideGateway({
           sea: this.sea,
-          port: this.options.gatewayPort || 8080,
-          enableCluster: true
+          port: this.options.gatewayPort !== undefined ? this.options.gatewayPort : 8080,
+          host: this.options.gatewayHost || '127.0.0.1',
+          apiKey: this.options.apiKey,
+          allowedOrigins: this.options.allowedOrigins
         });
         await this.gateway.listen();
-        this.log('info', `Daemon Gateway listening on port ${this.gateway.port}`);
+        this.log('info', `Daemon Gateway listening on http://${this.gateway.host}:${this.gateway.port}`);
       }
     } catch (err) {
       this.log('error', `Failed to initialize daemon gateway: ${err.message}`);
@@ -531,6 +592,78 @@ class OpenSideDaemon extends EventEmitter {
     return this;
   }
 
+  _startControlServer() {
+    if (this._ctlServer || !this.ctlSocketPath) return Promise.resolve();
+    const sockDir = path.dirname(this.ctlSocketPath);
+    if (process.platform !== 'win32') {
+      ensureStateDir(sockDir);
+      try {
+        if (fs.existsSync(this.ctlSocketPath)) fs.unlinkSync(this.ctlSocketPath);
+      } catch {}
+    }
+
+    return new Promise((resolve) => {
+      const srv = net.createServer((socket) => {
+        let buf = '';
+        socket.on('error', () => {});
+        socket.on('data', (chunk) => {
+          buf += chunk.toString('utf8');
+          if (buf.length > 16384) {
+            socket.destroy();
+            return;
+          }
+          const nl = buf.indexOf('\n');
+          if (nl === -1) return;
+          const line = buf.slice(0, nl).trim();
+          buf = '';
+          let cmd;
+          try {
+            cmd = JSON.parse(line);
+          } catch {
+            socket.end(JSON.stringify({ ok: false, error: 'Invalid JSON command' }) + '\n');
+            return;
+          }
+
+          if (cmd && cmd.cmd === 'STATUS') {
+            socket.end(JSON.stringify({ ok: true, status: this.getStatus() }) + '\n');
+            return;
+          }
+          if (cmd && cmd.cmd === 'STOP') {
+            socket.end(JSON.stringify({ ok: true, stopping: true, pid: process.pid }) + '\n', () => {
+              this.stop('IPC_STOP').then(() => {
+                if (require.main === module || this.options.exitOnSignal) {
+                  process.exit(0);
+                }
+              }).catch(() => {});
+            });
+            return;
+          }
+          if (cmd && cmd.cmd === 'PAUSE' && this.sea && typeof this.sea.pause === 'function') {
+            this.sea.pause();
+            socket.end(JSON.stringify({ ok: true, paused: true }) + '\n');
+            return;
+          }
+          if (cmd && cmd.cmd === 'RESUME' && this.sea && typeof this.sea.resume === 'function') {
+            this.sea.resume();
+            socket.end(JSON.stringify({ ok: true, paused: false }) + '\n');
+            return;
+          }
+          socket.end(JSON.stringify({ ok: false, error: 'Unknown control command' }) + '\n');
+        });
+      });
+
+      srv.once('error', (err) => {
+        this.log('warn', `Control socket unavailable (${err.message}); falling back to PID-only control`);
+        this._ctlServer = null;
+        resolve();
+      });
+      srv.listen(this.ctlSocketPath, () => {
+        this._ctlServer = srv;
+        resolve();
+      });
+    });
+  }
+
   /**
    * Wires graceful signal handlers.
    */
@@ -555,12 +688,12 @@ class OpenSideDaemon extends EventEmitter {
     };
 
     this._exitHandler = handleSignal;
-    process.once('SIGINT', handleSignal);
-    process.once('SIGTERM', handleSignal);
+    process.on('SIGINT', handleSignal);
+    process.on('SIGTERM', handleSignal);
     if (process.platform === 'win32') {
-      process.once('SIGBREAK', handleSignal);
+      process.on('SIGBREAK', handleSignal);
     } else {
-      process.once('SIGHUP', handleSignal);
+      process.on('SIGHUP', handleSignal);
     }
   }
 
@@ -588,6 +721,22 @@ class OpenSideDaemon extends EventEmitter {
     if (this._processExitHook) {
       process.removeListener('exit', this._processExitHook);
       this._processExitHook = null;
+    }
+
+    // Close IPC control server if running
+    if (this._ctlServer) {
+      try {
+        if (typeof this._ctlServer.closeAllConnections === 'function') {
+          this._ctlServer.closeAllConnections();
+        }
+        await new Promise((resolve) => this._ctlServer.close(() => resolve()));
+      } catch {}
+      this._ctlServer = null;
+      if (process.platform !== 'win32' && this.ctlSocketPath) {
+        try {
+          if (fs.existsSync(this.ctlSocketPath)) fs.unlinkSync(this.ctlSocketPath);
+        } catch {}
+      }
     }
 
     // Close HTTP gateway if running
@@ -689,8 +838,146 @@ class OpenSideDaemon extends EventEmitter {
       numWorkers: this.workers.size,
       queuedTasks: this.taskQueue.length,
       activeTasks,
+      gatewayPort: this.gateway ? this.gateway.port : null,
       workers: workerStats
     };
+  }
+
+  /**
+   * Sends a single IPC command to a running daemon control socket.
+   * @private
+   */
+  static _sendControlCommand(ctlSocketPath, payload, timeoutMs = 1500) {
+    return new Promise((resolve, reject) => {
+      const client = net.connect(ctlSocketPath);
+      let data = '';
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        client.destroy();
+        reject(new Error('Daemon control IPC timed out'));
+      }, timeoutMs);
+      if (typeof timer.unref === 'function') timer.unref();
+
+      client.on('connect', () => {
+        client.write(JSON.stringify(payload) + '\n');
+      });
+      client.on('data', (chunk) => {
+        data += chunk.toString('utf8');
+        const nl = data.indexOf('\n');
+        if (nl !== -1 && !settled) {
+          settled = true;
+          clearTimeout(timer);
+          client.end();
+          try {
+            resolve(JSON.parse(data.slice(0, nl)));
+          } catch (err) {
+            reject(err);
+          }
+        }
+      });
+      client.on('error', (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+  }
+
+  /**
+   * Queries status of an already-running OpenSideDaemon across processes via IPC/PID.
+   * @param {object} [options]
+   * @returns {Promise<object>}
+   */
+  static async queryStatus(options = {}) {
+    const statePaths = resolveStatePaths(options);
+    const pidFile = options.pidFile || statePaths.pidFile;
+    const ctlSocketPath = deriveControlSocketPath(pidFile, options);
+
+    try {
+      const reply = await OpenSideDaemon._sendControlCommand(ctlSocketPath, { cmd: 'STATUS' });
+      if (reply && reply.ok && reply.status) {
+        return reply.status;
+      }
+    } catch {
+      // Fallback to PID file check
+    }
+
+    if (fs.existsSync(pidFile)) {
+      try {
+        const storedPid = parseInt(fs.readFileSync(pidFile, 'utf8').trim(), 10);
+        if (!Number.isNaN(storedPid)) {
+          let alive = false;
+          try {
+            process.kill(storedPid, 0);
+            alive = true;
+          } catch (kErr) {
+            if (kErr && kErr.code === 'EPERM') alive = true;
+          }
+          if (alive) {
+            return {
+              running: true,
+              pid: storedPid,
+              isMaster: true,
+              numWorkers: null,
+              queuedTasks: 0,
+              activeTasks: 0,
+              gatewayPort: null,
+              workers: []
+            };
+          }
+        }
+      } catch {}
+    }
+
+    return {
+      running: false,
+      pid: null,
+      isMaster: false,
+      numWorkers: 0,
+      queuedTasks: 0,
+      activeTasks: 0,
+      gatewayPort: null,
+      workers: []
+    };
+  }
+
+  /**
+   * Stops an already-running OpenSideDaemon across processes via IPC or SIGTERM.
+   * @param {object} [options]
+   * @returns {Promise<{ stopped: boolean, pid: number | null, method: string }>}
+   */
+  static async stopRunning(options = {}) {
+    const statePaths = resolveStatePaths(options);
+    const pidFile = options.pidFile || statePaths.pidFile;
+    const ctlSocketPath = deriveControlSocketPath(pidFile, options);
+
+    try {
+      const reply = await OpenSideDaemon._sendControlCommand(ctlSocketPath, { cmd: 'STOP' }, 3000);
+      if (reply && reply.ok) {
+        return { stopped: true, pid: reply.pid || null, method: 'ipc' };
+      }
+    } catch {
+      // Fallback to PID signal
+    }
+
+    if (fs.existsSync(pidFile)) {
+      const storedPid = parseInt(fs.readFileSync(pidFile, 'utf8').trim(), 10);
+      if (!Number.isNaN(storedPid)) {
+        try {
+          process.kill(storedPid, 'SIGTERM');
+          return { stopped: true, pid: storedPid, method: 'sigterm' };
+        } catch (err) {
+          if (err && err.code === 'ESRCH') {
+            try { fs.unlinkSync(pidFile); } catch {}
+          }
+        }
+      }
+    }
+
+    return { stopped: false, pid: null, method: 'none' };
   }
 }
 
@@ -703,10 +990,14 @@ if (cluster.isWorker) {
   });
 } else if (require.main === module) {
   // Standalone CLI execution
+  const statePaths = resolveStatePaths();
+  ensureStateDir(statePaths.logsDir);
   const daemon = new OpenSideDaemon({
     enableGateway: true,
     gatewayPort: process.env.PORT ? parseInt(process.env.PORT, 10) : 8080,
-    logFile: path.resolve(process.cwd(), 'daemon.log')
+    pidFile: statePaths.pidFile,
+    logFile: statePaths.logFile,
+    ctlSocketPath: statePaths.ctlSocketPath
   });
 
   daemon.start().catch((err) => {

@@ -341,7 +341,7 @@ test('STUN Message Parser - Truncated and malformed attribute payload error hand
     /is not a multiple of 4 bytes/
   );
 
-  // 2. Truncated attribute value (TLV length claims more than remaining packet bytes)
+  // 2. Truncated attribute value (TLV length claims more than remaining packet bytes) -> fail-closed
   const incValBuf = Buffer.alloc(28); // 20 header + 8 bytes
   incValBuf.writeUInt16BE(STUN_MSG_TYPE.BINDING_RESPONSE, 0);
   incValBuf.writeUInt16BE(8, 2);
@@ -349,8 +349,7 @@ test('STUN Message Parser - Truncated and malformed attribute payload error hand
   txId.copy(incValBuf, 8);
   incValBuf.writeUInt16BE(0x8001, 20); // Attr type
   incValBuf.writeUInt16BE(10, 22); // Claims 10 bytes value, but only 4 bytes remain (28 - 24 = 4)
-  const parsedIncVal = parseStunMessage(incValBuf);
-  assert.strictEqual(parsedIncVal.attributes.length, 0); // Breaks loop safely without crash
+  assert.throws(() => parseStunMessage(incValBuf), /truncated/i);
 
   // 3. Corrupted XOR-MAPPED-ADDRESS: Unsupported address family throws fail-closed
   const badFamAttr = Buffer.alloc(12);

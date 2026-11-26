@@ -12,10 +12,19 @@ const { StandbySandbox } = require('./sandbox');
 const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_PORT = 0;
 const DEFAULT_MAX_FRAME_SIZE = 16 * 1024 * 1024; // 16 MB
+const DEFAULT_MAX_PRE_AUTH_BYTES = 64 * 1024; // 64 KB pre-auth ceiling
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 5000;
+const DEFAULT_CONNECT_TIMEOUT_MS = 5000;
 const DEFAULT_SHARD_TIMEOUT_MS = 10000;
 const DEFAULT_TIME_DRIFT_MS = 60000;
+const DEFAULT_KEY_ROTATION_GRACE_MS = 5000;
+const DEFAULT_MAX_STREAMS_PER_CONNECTION = 1024;
+const DEFAULT_INITIAL_STREAM_WINDOW_BYTES = 256 * 1024;
+const DEFAULT_PADDING_BUCKET_BYTES = 256;
 const MAX_SEEN_HANDSHAKE_NONCES = 10000;
+const MAX_PINNED_PEER_KEYS = 10000;
+const MAX_PEX_PEERS_PER_SYNC = 50;
+const DEFAULT_PEX_MIN_INTERVAL_MS = 5000;
 
 // Multiplex stream frame flags & constants
 const STREAM_FRAME_TAG = 0x03;
@@ -23,6 +32,7 @@ const STREAM_FLAG_DATA = 0x00;
 const STREAM_FLAG_FIN  = 0x01;
 const STREAM_FLAG_RST  = 0x02;
 const STREAM_FLAG_MSG  = 0x04;
+const STREAM_FLAG_WINDOW_UPDATE = 0x08;
 
 class FrameTooLargeError extends Error {
   constructor(message) {
@@ -90,10 +100,70 @@ class P2PStream extends Duplex {
     this.peerId = options.peerId || null;
     this._remoteClosed = false;
     this._reset = false;
+    this._localFinSent = false;
+    const initWin = (options.initialWindowBytes > 0 && Number.isSafeInteger(options.initialWindowBytes))
+      ? options.initialWindowBytes
+      : ((options.node && options.node.initialStreamWindowBytes) || DEFAULT_INITIAL_STREAM_WINDOW_BYTES);
+    this.initialWindowBytes = initWin;
+    this.sendWindow = initWin;
+    this.recvWindow = initWin;
+    this._recvConsumed = 0;
+    this._windowWaiters = [];
   }
 
-  _read(size) {
-    // Backpressure handled automatically by push()
+  _wakeWindowWaiters(err = null) {
+    if (this._windowWaiters.length === 0) return;
+    const waiters = this._windowWaiters.splice(0);
+    for (const w of waiters) {
+      w(err);
+    }
+  }
+
+  _grantSendWindow(delta) {
+    if (!Number.isSafeInteger(delta) || delta <= 0) return;
+    this.sendWindow += delta;
+    if (this.sendWindow > 0) {
+      this._wakeWindowWaiters(null);
+    }
+  }
+
+  _waitForSendWindow() {
+    if (this.sendWindow > 0) return Promise.resolve();
+    if (this._reset || this.destroyed || !this.socket || this.socket.destroyed || !this.socket.writable) {
+      return Promise.reject(new SocketDestroyedError(`Cannot write to stream ${this.streamId}: socket or stream closed`));
+    }
+    return new Promise((resolve, reject) => {
+      const waiter = (err) => {
+        if (err) {
+          reject(err);
+        } else if (this._reset || this.destroyed || !this.socket || this.socket.destroyed || !this.socket.writable) {
+          reject(new SocketDestroyedError(`Cannot write to stream ${this.streamId}: socket or stream closed`));
+        } else if (this.sendWindow > 0) {
+          resolve();
+        } else {
+          this._windowWaiters.push(waiter);
+        }
+      };
+      this._windowWaiters.push(waiter);
+    });
+  }
+
+  _maybeSendWindowUpdate() {
+    if (this._reset || this.destroyed || this._remoteClosed || !this.socket || this.socket.destroyed || !this.socket.writable) {
+      return;
+    }
+    const threshold = Math.max(1, Math.floor(this.initialWindowBytes / 2));
+    if (this._recvConsumed >= threshold) {
+      const delta = this._recvConsumed;
+      this._recvConsumed = 0;
+      const deltaBuf = Buffer.allocUnsafe(4);
+      deltaBuf.writeUInt32BE(delta >>> 0, 0);
+      this.node._sendEncryptedStreamFrame(this.socket, this.streamId, deltaBuf, STREAM_FLAG_WINDOW_UPDATE, 'raw').catch(() => {});
+    }
+  }
+
+  _read(_size) {
+    this._maybeSendWindowUpdate();
   }
 
   _write(chunk, encoding, callback) {
@@ -102,12 +172,20 @@ class P2PStream extends Duplex {
       return;
     }
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, encoding);
-    try {
-      const frame = P2PNode.encodeStreamFrame(this.streamId, buf, STREAM_FLAG_DATA, this.node.maxFrameSize);
-      this.socket.write(frame, callback);
-    } catch (err) {
-      callback(err);
-    }
+    const sendChunks = async () => {
+      const chunkLimit = Math.max(1, Math.min(this.initialWindowBytes, Math.max(1, this.node.maxFrameSize - 4096)));
+      let offset = 0;
+      do {
+        await this._waitForSendWindow();
+        const avail = Math.max(1, Math.min(this.sendWindow, chunkLimit));
+        const end = buf.length === 0 ? 0 : Math.min(buf.length, offset + avail);
+        const slice = buf.subarray(offset, end);
+        this.sendWindow -= slice.length;
+        offset = end;
+        await this.node._sendEncryptedStreamFrame(this.socket, this.streamId, slice, STREAM_FLAG_DATA, 'raw');
+      } while (offset < buf.length);
+    };
+    sendChunks().then(() => callback(), (err) => callback(err));
   }
 
   _final(callback) {
@@ -115,12 +193,10 @@ class P2PStream extends Duplex {
       callback();
       return;
     }
-    try {
-      const frame = P2PNode.encodeStreamFrame(this.streamId, Buffer.allocUnsafe(0), STREAM_FLAG_FIN, this.node.maxFrameSize);
-      this.socket.write(frame, callback);
-    } catch (err) {
-      callback(err);
-    }
+    this._localFinSent = true;
+    this.node
+      ._sendEncryptedStreamFrame(this.socket, this.streamId, Buffer.allocUnsafe(0), STREAM_FLAG_FIN, 'raw')
+      .then(() => callback(), (err) => callback(err));
   }
 
   /**
@@ -132,14 +208,11 @@ class P2PStream extends Duplex {
     if (this._reset || this.destroyed || !this.socket || this.socket.destroyed || !this.socket.writable) {
       throw new SocketDestroyedError(`Cannot send message on stream ${this.streamId}: stream closed`);
     }
+    await this._waitForSendWindow();
     const format = this.node && this.node.useV8Serialization ? 'v8' : 'json';
-    const frame = P2PNode.encodeStreamFrame(this.streamId, message, STREAM_FLAG_MSG, this.node.maxFrameSize, format);
-    return new Promise((resolve, reject) => {
-      this.socket.write(frame, (err) => {
-        if (err) reject(err);
-        else resolve();
-      });
-    });
+    const estBytes = Buffer.isBuffer(message) ? message.length : 64;
+    this.sendWindow -= estBytes;
+    await this.node._sendEncryptedStreamFrame(this.socket, this.streamId, message, STREAM_FLAG_MSG, format);
   }
 
   /**
@@ -149,15 +222,25 @@ class P2PStream extends Duplex {
   reset(err) {
     if (this._reset) return;
     this._reset = true;
+    const resetErr = err || new MultiplexError(`Stream ${this.streamId} reset`, 'ERR_STREAM_RESET');
+    this._wakeWindowWaiters(resetErr);
     if (this.socket && !this.socket.destroyed && this.socket.writable) {
-      try {
-        const frame = P2PNode.encodeStreamFrame(this.streamId, Buffer.allocUnsafe(0), STREAM_FLAG_RST, this.node.maxFrameSize);
-        this.socket.write(frame);
-      } catch {
-        // Ignore write error on reset
-      }
+      this.node
+        ._sendEncryptedStreamFrame(this.socket, this.streamId, Buffer.allocUnsafe(0), STREAM_FLAG_RST, 'raw')
+        .catch(() => {});
     }
-    this.destroy(err || new MultiplexError(`Stream ${this.streamId} reset`, 'ERR_STREAM_RESET'));
+    this.destroy(resetErr);
+  }
+
+  _destroy(err, callback) {
+    this._wakeWindowWaiters(err || new SocketDestroyedError(`Stream ${this.streamId} destroyed`));
+    if (!this._reset && !this._localFinSent && !this._remoteClosed && this.socket && !this.socket.destroyed && this.socket.writable) {
+      this._reset = true;
+      this.node
+        ._sendEncryptedStreamFrame(this.socket, this.streamId, Buffer.allocUnsafe(0), STREAM_FLAG_RST, 'raw')
+        .catch(() => {});
+    }
+    callback(err);
   }
 }
 
@@ -235,9 +318,34 @@ class P2PNode extends EventEmitter {
     this._sockets = new Set();
     this._socketMeta = new WeakMap();
     this._pendingShards = new Map();
-    this._seenHandshakeNonces = new Set();
+    this._seenHandshakeNonces = new Map();
     this.pinnedPeerKeys = new Map();
-    this.requireHandshakeSignature = Boolean(options.requireHandshakeSignature);
+    this.requireHandshakeSignature = options.requireHandshakeSignature !== undefined
+      ? Boolean(options.requireHandshakeSignature)
+      : true;
+    this.maxPreAuthBytes = options.maxPreAuthBytes !== undefined
+      ? options.maxPreAuthBytes
+      : DEFAULT_MAX_PRE_AUTH_BYTES;
+    this.connectTimeoutMs = options.connectTimeoutMs !== undefined
+      ? options.connectTimeoutMs
+      : DEFAULT_CONNECT_TIMEOUT_MS;
+    this.keyRotationGraceMs = options.keyRotationGraceMs !== undefined
+      ? options.keyRotationGraceMs
+      : DEFAULT_KEY_ROTATION_GRACE_MS;
+    this.maxStreamsPerConnection = options.maxStreamsPerConnection !== undefined
+      ? options.maxStreamsPerConnection
+      : DEFAULT_MAX_STREAMS_PER_CONNECTION;
+    this.initialStreamWindowBytes = options.initialStreamWindowBytes !== undefined
+      ? options.initialStreamWindowBytes
+      : DEFAULT_INITIAL_STREAM_WINDOW_BYTES;
+    this.paddingBucketBytes = options.paddingBucketBytes !== undefined
+      ? options.paddingBucketBytes
+      : DEFAULT_PADDING_BUCKET_BYTES;
+    this.maxPinnedPeerKeys = options.maxPinnedPeerKeys !== undefined
+      ? options.maxPinnedPeerKeys
+      : MAX_PINNED_PEER_KEYS;
+    this.noPexShare = Boolean(options.noPexShare);
+    this._pexRateLimits = new Map();
     this._listeningPromise = null;
     this._closePromise = null;
     this._closing = false;
@@ -540,10 +648,11 @@ class P2PNode extends EventEmitter {
 
   /**
    * Connects to a remote TCP or local IPC peer endpoint and attaches the framed wire parser.
-   * @param {{ host?: string, port?: number, ipcPath?: string } | string} endpoint
+   * @param {{ host?: string, port?: number, ipcPath?: string, connectTimeoutMs?: number } | string} endpoint
+   * @param {object} [options]
    * @returns {Promise<net.Socket>}
    */
-  connect(endpoint) {
+  connect(endpoint, options = {}) {
     if (this._closing) {
       return Promise.reject(new Error('Cannot connect: node is closing'));
     }
@@ -576,9 +685,14 @@ class P2PNode extends EventEmitter {
       storedEndpoint = { host, port };
     }
 
+    const timeoutMs = options.connectTimeoutMs !== undefined
+      ? options.connectTimeoutMs
+      : (normalized.connectTimeoutMs !== undefined ? normalized.connectTimeoutMs : this.connectTimeoutMs);
+
     return new Promise((resolve, reject) => {
       let settled = false;
       let socket;
+      let connectTimer = null;
 
       try {
         socket = this._net.createConnection(connectOpts);
@@ -590,6 +704,10 @@ class P2PNode extends EventEmitter {
       this._sockets.add(socket);
 
       const cleanupPreConnect = () => {
+        if (connectTimer) {
+          clearTimeout(connectTimer);
+          connectTimer = null;
+        }
         socket.removeListener('connect', onConnect);
         socket.removeListener('error', onError);
         socket.removeListener('close', onCloseBeforeConnect);
@@ -629,6 +747,26 @@ class P2PNode extends EventEmitter {
         this._setupSocket(socket, { direction: 'outbound', endpoint: storedEndpoint });
         resolve(socket);
       };
+
+      if (typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        connectTimer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          cleanupPreConnect();
+          this._sockets.delete(socket);
+          try {
+            socket.destroy();
+          } catch {
+            // Ignore cleanup errors
+          }
+          const err = new Error(`Connection to ${storedEndpoint.ipcPath || `${storedEndpoint.host}:${storedEndpoint.port}`} timed out after ${timeoutMs}ms`);
+          err.code = 'ETIMEDOUT';
+          reject(err);
+        }, timeoutMs);
+        if (typeof connectTimer.unref === 'function') {
+          connectTimer.unref();
+        }
+      }
 
       socket.once('error', onError);
       socket.once('close', onCloseBeforeConnect);
@@ -670,12 +808,17 @@ class P2PNode extends EventEmitter {
       handshakeState: 'UNAUTHENTICATED',
       peerId: null,
       publicKey: null,
+      identityPublicKey: null,
       sessionKey: null,
       epoch: null,
+      previousSession: null,
+      localEphemeralX25519: null,
       pendingHandshake: null,
       inboundAuthTimer: null,
       closed: false,
       streams: new Map(),
+      nextOddStreamId: 1,
+      nextEvenStreamId: 2,
       parser: {
         chunks: [],
         totalBytes: 0,
@@ -709,8 +852,12 @@ class P2PNode extends EventEmitter {
 
     if (parser.chunks[0].length > n) {
       const head = parser.chunks[0];
-      const slice = head.subarray(0, n);
-      parser.chunks[0] = head.subarray(n);
+      // Copy small prefix when the backing ArrayBuffer slab is significantly larger than the remaining slice
+      const slice = Buffer.from(head.subarray(0, n));
+      const rem = head.subarray(n);
+      parser.chunks[0] = (head.buffer.byteLength > 65536 && rem.length * 4 < head.buffer.byteLength)
+        ? Buffer.from(rem)
+        : rem;
       parser.totalBytes -= n;
       return slice;
     }
@@ -732,7 +879,10 @@ class P2PNode extends EventEmitter {
         parser.chunks.shift();
       } else {
         chunk.copy(out, offset, 0, needed);
-        parser.chunks[0] = chunk.subarray(needed);
+        const rem = chunk.subarray(needed);
+        parser.chunks[0] = (chunk.buffer.byteLength > 65536 && rem.length * 4 < chunk.buffer.byteLength)
+          ? Buffer.from(rem)
+          : rem;
         offset += needed;
       }
     }
@@ -754,6 +904,19 @@ class P2PNode extends EventEmitter {
     parser.chunks.push(buf);
     parser.totalBytes += buf.length;
 
+    if (meta.handshakeState !== 'ESTABLISHED' && parser.totalBytes > Math.min(this.maxFrameSize, this.maxPreAuthBytes)) {
+      const limit = Math.min(this.maxFrameSize, this.maxPreAuthBytes);
+      const excess = parser.totalBytes;
+      parser.chunks.length = 0;
+      parser.totalBytes = 0;
+      const err = excess > this.maxFrameSize
+        ? new FrameTooLargeError(`Incoming pre-auth data (${excess} bytes) exceeds maxFrameSize (${this.maxFrameSize} bytes)`)
+        : new SecurityError(`Pre-auth buffer (${excess} bytes) exceeds maxPreAuthBytes (${limit} bytes)`);
+      if (!(err instanceof FrameTooLargeError)) err.code = 'ERR_PREAUTH_LIMIT';
+      this._failSocket(socket, err);
+      return;
+    }
+
     while (!meta.closed && !socket.destroyed) {
       if (parser.expectedLength === null) {
         if (parser.totalBytes < 4) {
@@ -770,6 +933,14 @@ class P2PNode extends EventEmitter {
           );
           return;
         }
+        if (meta.handshakeState !== 'ESTABLISHED' && frameLength > this.maxPreAuthBytes) {
+          parser.chunks.length = 0;
+          parser.totalBytes = 0;
+          const preAuthErr = new SecurityError(`Pre-auth frame length (${frameLength} bytes) exceeds maxPreAuthBytes (${this.maxPreAuthBytes} bytes)`);
+          preAuthErr.code = 'ERR_PREAUTH_LIMIT';
+          this._failSocket(socket, preAuthErr);
+          return;
+        }
         if (frameLength === 0) {
           parser.expectedLength = null;
           continue;
@@ -784,21 +955,26 @@ class P2PNode extends EventEmitter {
       const bodyBuf = this._readExactFromParser(parser, parser.expectedLength);
       parser.expectedLength = null;
 
-      // Check for multiplexed stream frame (format tag 0x03)
+      // Reject ALL raw plaintext multiplexed stream frames (0x03) on the wire fail-closed:
+      // multiplexed stream frames must travel inside the AEAD-encrypted session layer.
       if (bodyBuf.length >= 4 && bodyBuf[0] === STREAM_FRAME_TAG) {
-        if (meta.handshakeState !== 'ESTABLISHED') {
-          parser.chunks.length = 0;
-          parser.totalBytes = 0;
-          const unauthErr = new SecurityError('Multiplexed stream frame received on unauthenticated connection');
-          unauthErr.code = 'ERR_UNAUTHENTICATED_STREAM_FRAME';
-          this._failSocket(socket, unauthErr);
-          return;
-        }
-        const streamId = bodyBuf.readUInt16BE(1);
-        const flags = bodyBuf.readUInt8(3);
-        const payloadData = bodyBuf.subarray(4);
-        this._handleStreamFrame(socket, meta, streamId, flags, payloadData);
-        continue;
+        parser.chunks.length = 0;
+        parser.totalBytes = 0;
+        const streamErr = meta.handshakeState !== 'ESTABLISHED'
+          ? Object.assign(new SecurityError('Multiplexed stream frame received on unauthenticated connection'), { code: 'ERR_UNAUTHENTICATED_STREAM_FRAME' })
+          : Object.assign(new SecurityError('Plaintext multiplexed stream frame rejected: stream frames must be AEAD-encrypted'), { code: 'ERR_PLAINTEXT_STREAM_FRAME' });
+        this._failSocket(socket, streamErr);
+        return;
+      }
+
+      // Reject pre-auth V8 deserialization fail-closed
+      if (meta.handshakeState !== 'ESTABLISHED' && bodyBuf.length > 0 && (bodyBuf[0] === 0xff || bodyBuf[0] === 0x02)) {
+        parser.chunks.length = 0;
+        parser.totalBytes = 0;
+        const v8Err = new SecurityError('Pre-auth V8 deserialization rejected');
+        v8Err.code = 'ERR_PREAUTH_V8_REJECTED';
+        this._failSocket(socket, v8Err);
+        return;
       }
 
       let message;
@@ -909,6 +1085,7 @@ class P2PNode extends EventEmitter {
           this._storePeerSession(remainingLiveSocket, {
             peerId,
             publicKey: remainingLiveSocket.publicKey,
+            identityPublicKey: remainingLiveSocket.identityPublicKey,
             sessionKey: remainingLiveSocket.sessionKey,
             epoch: remainingLiveSocket.epoch
           });
@@ -919,9 +1096,7 @@ class P2PNode extends EventEmitter {
             peerEntry.pendingRotation = null;
           }
           this.peers.delete(peerId);
-          if (typeof this.crypto.resetReplayState === 'function') {
-            this.crypto.resetReplayState(peerId);
-          }
+          // Do not resetReplayState(peerId) across reconnects so replay protection persists across session flaps
         }
       }
 
@@ -945,6 +1120,36 @@ class P2PNode extends EventEmitter {
     }
   }
 
+  async _sendEncryptedStreamFrame(socket, streamId, data = Buffer.allocUnsafe(0), flags = STREAM_FLAG_DATA, format = 'raw') {
+    if (!socket || socket.destroyed || !socket.writable) {
+      throw new SocketDestroyedError(`Cannot write to stream ${streamId}: socket closed`);
+    }
+    const meta = this._socketMeta.get(socket);
+    if (!meta || meta.closed || meta.handshakeState !== 'ESTABLISHED') {
+      throw new SocketDestroyedError(`Cannot write to stream ${streamId}: handshake not established`);
+    }
+    // Validate bounds and encode stream payload safely
+    const encoded = P2PNode.encodeStreamFrame(streamId, data, flags, this.maxFrameSize, format);
+    const payloadBuf = encoded.subarray(8);
+    await this.sendEncryptedMessage(socket, 'STREAM_FRAME', {
+      streamId,
+      flags,
+      format,
+      dataB64: payloadBuf.length > 0 ? payloadBuf.toString('base64') : ''
+    });
+  }
+
+  _handleEncryptedStreamPayload(socket, meta, framePayload) {
+    if (!framePayload || typeof framePayload !== 'object') return;
+    const { streamId, flags, dataB64 } = framePayload;
+    if (!Number.isSafeInteger(streamId) || streamId < 0 || streamId > 0xffff) return;
+    if (!Number.isSafeInteger(flags) || flags < 0 || flags > 0xff) return;
+    const payloadData = (typeof dataB64 === 'string' && dataB64.length > 0)
+      ? Buffer.from(dataB64, 'base64')
+      : Buffer.allocUnsafe(0);
+    this._handleStreamFrame(socket, meta, streamId, flags, payloadData);
+  }
+
   _handleStreamFrame(socket, meta, streamId, flags, payloadData) {
     if (meta.closed || socket.destroyed) return;
 
@@ -952,6 +1157,12 @@ class P2PNode extends EventEmitter {
     if (!stream) {
       if (flags & STREAM_FLAG_RST) {
         // Stream already gone or reset, ignore
+        return;
+      }
+      if (meta.streams.size >= this.maxStreamsPerConnection) {
+        const capErr = new MultiplexError(`Max streams per connection (${this.maxStreamsPerConnection}) exceeded`, 'ERR_MAX_STREAMS');
+        this._emitWireError(capErr, { socket, peerId: meta.peerId, streamId });
+        this._sendEncryptedStreamFrame(socket, streamId, Buffer.allocUnsafe(0), STREAM_FLAG_RST, 'raw').catch(() => {});
         return;
       }
       // Allocate inbound P2PStream
@@ -970,6 +1181,14 @@ class P2PNode extends EventEmitter {
       this.emit('stream', stream, { peerId: meta.peerId, socket, streamId });
     }
 
+    if (flags & STREAM_FLAG_WINDOW_UPDATE) {
+      if (payloadData.length >= 4) {
+        const delta = payloadData.readUInt32BE(0);
+        stream._grantSendWindow(delta);
+      }
+      return;
+    }
+
     if (flags & STREAM_FLAG_RST) {
       stream._reset = true;
       meta.streams.delete(streamId);
@@ -978,7 +1197,7 @@ class P2PNode extends EventEmitter {
     }
 
     if (flags & STREAM_FLAG_MSG) {
-      // Decode structured message
+      // Decode structured message safely (never run v8.deserialize on unvalidated raw buffers without flag)
       let parsed = null;
       try {
         if (payloadData.length > 0 && (payloadData[0] === 0xff || payloadData[0] === 0x02)) {
@@ -990,10 +1209,17 @@ class P2PNode extends EventEmitter {
       } catch {
         parsed = payloadData;
       }
+      const msgBytes = payloadData.length > 0 ? payloadData.length : 64;
+      stream._recvConsumed += msgBytes;
+      stream._maybeSendWindowUpdate();
       stream.emit('message', parsed);
       this.emit('streamMessage', { streamId, data: parsed, peerId: meta.peerId, socket });
     } else if (payloadData.length > 0) {
-      stream.push(payloadData);
+      stream._recvConsumed += payloadData.length;
+      const canPushMore = stream.push(payloadData);
+      if (canPushMore) {
+        stream._maybeSendWindowUpdate();
+      }
     }
 
     if (flags & STREAM_FLAG_FIN) {
@@ -1004,6 +1230,7 @@ class P2PNode extends EventEmitter {
 
   /**
    * Creates or allocates a new multiplexed logical duplex stream over an existing connection.
+   * Uses odd/even streamId parity (outbound=odd, inbound=even) when auto-assigning IDs.
    * @param {string | net.Socket} peerIdOrSocket
    * @param {object} [options]
    * @param {number} [options.streamId] Explicit stream ID (0-65535) or auto-assigned
@@ -1022,6 +1249,9 @@ class P2PNode extends EventEmitter {
     if (!meta || meta.closed || !socket || socket.destroyed || !socket.writable) {
       throw new SocketDestroyedError(`Cannot create stream on disconnected peer or socket`);
     }
+    if (meta.streams.size >= this.maxStreamsPerConnection) {
+      throw new MultiplexError(`Max streams per connection (${this.maxStreamsPerConnection}) exceeded`, 'ERR_MAX_STREAMS');
+    }
 
     let streamId = options.streamId;
     if (streamId !== undefined) {
@@ -1032,17 +1262,28 @@ class P2PNode extends EventEmitter {
         throw new MultiplexError(`Stream ID ${streamId} already active on this socket`, 'ERR_STREAM_EXISTS');
       }
     } else {
-      // Auto-assign next free streamId
-      let candidate = this._nextStreamId;
+      // Auto-assign parity-separated streamId: outbound initiator uses odd IDs, inbound responder uses even IDs
+      const isOutbound = meta.direction === 'outbound';
+      let candidate = isOutbound ? meta.nextOddStreamId : meta.nextEvenStreamId;
       let attempts = 0;
-      while (meta.streams.has(candidate) && attempts < 65535) {
-        candidate = (candidate % 65535) + 1;
+      const maxSlots = 32768;
+      while (meta.streams.has(candidate) && attempts < maxSlots) {
+        candidate += 2;
+        if (candidate > 0xffff) {
+          candidate = isOutbound ? 1 : 2;
+        }
         attempts++;
       }
-      if (attempts >= 65535) {
+      if (attempts >= maxSlots) {
         throw new MultiplexError('Exhausted stream ID space on connection', 'ERR_STREAM_EXHAUSTED');
       }
-      this._nextStreamId = (candidate % 65535) + 1;
+      let next = candidate + 2;
+      if (next > 0xffff) next = isOutbound ? 1 : 2;
+      if (isOutbound) {
+        meta.nextOddStreamId = next;
+      } else {
+        meta.nextEvenStreamId = next;
+      }
       streamId = candidate;
     }
 
@@ -1051,6 +1292,7 @@ class P2PNode extends EventEmitter {
       node: this,
       socket,
       peerId,
+      initialWindowBytes: options.initialWindowBytes,
       streamOptions: options
     });
 
@@ -1064,7 +1306,7 @@ class P2PNode extends EventEmitter {
     return stream;
   }
 
-  _writeFrame(socket, payload) {
+  _writeFrame(socket, payload, format) {
     return new Promise((resolve, reject) => {
       if (!socket || socket.destroyed || !socket.writable) {
         reject(new SocketDestroyedError('Cannot write to closed or destroyed socket'));
@@ -1073,7 +1315,7 @@ class P2PNode extends EventEmitter {
 
       let frame;
       try {
-        frame = this.encodeFrame(payload);
+        frame = this.encodeFrame(payload, format);
       } catch (err) {
         reject(err);
         return;
@@ -1134,12 +1376,55 @@ class P2PNode extends EventEmitter {
   }
 
   _recordHandshakeNonce(nodeId, nonce) {
+    const now = this._now();
+    const maxDrift = this._maxDriftMs();
     const nonceKey = `${nodeId}:${String(nonce)}`;
-    this._seenHandshakeNonces.add(nonceKey);
+    this._seenHandshakeNonces.set(nonceKey, now);
     if (this._seenHandshakeNonces.size > MAX_SEEN_HANDSHAKE_NONCES) {
-      const oldest = this._seenHandshakeNonces.values().next().value;
-      this._seenHandshakeNonces.delete(oldest);
+      for (const [k, ts] of this._seenHandshakeNonces.entries()) {
+        if (now - ts > maxDrift) {
+          this._seenHandshakeNonces.delete(k);
+        }
+        if (this._seenHandshakeNonces.size <= MAX_SEEN_HANDSHAKE_NONCES) break;
+      }
+      while (this._seenHandshakeNonces.size > MAX_SEEN_HANDSHAKE_NONCES) {
+        const oldest = this._seenHandshakeNonces.keys().next().value;
+        this._seenHandshakeNonces.delete(oldest);
+      }
     }
+  }
+
+  _generateEphemeralX25519() {
+    const kp = crypto.generateKeyPairSync('x25519');
+    return {
+      privateKey: kp.privateKey,
+      publicKeyHex: kp.publicKey.export({ type: 'spki', format: 'der' }).toString('hex')
+    };
+  }
+
+  _pinPeerKeys(nodeId, publicKey, identityPublicKey) {
+    const existing = this.pinnedPeerKeys.get(nodeId);
+    if (existing) {
+      const pinnedPub = typeof existing === 'string' ? existing : existing.publicKey;
+      const pinnedIdPub = typeof existing === 'object' && existing ? existing.identityPublicKey : null;
+      if (pinnedPub !== publicKey) {
+        return { ok: false, error: new Error(`Handshake failed: TOFU key mismatch for peer ${nodeId}`) };
+      }
+      if (pinnedIdPub && identityPublicKey && pinnedIdPub !== identityPublicKey) {
+        return { ok: false, error: new Error(`Handshake failed: TOFU Ed25519 identity key mismatch for peer ${nodeId}`) };
+      }
+      // Refresh LRU position
+      this.pinnedPeerKeys.delete(nodeId);
+      this.pinnedPeerKeys.set(nodeId, { publicKey, identityPublicKey: identityPublicKey || pinnedIdPub || null });
+      return { ok: true };
+    }
+    while (this.pinnedPeerKeys.size >= this.maxPinnedPeerKeys) {
+      const oldest = this.pinnedPeerKeys.keys().next().value;
+      if (oldest === undefined) break;
+      this.pinnedPeerKeys.delete(oldest);
+    }
+    this.pinnedPeerKeys.set(nodeId, { publicKey, identityPublicKey: identityPublicKey || null });
+    return { ok: true };
   }
 
   _deriveEpochSessionKey(peerPublicKey, epoch, connectionSalt) {
@@ -1153,10 +1438,65 @@ class P2PNode extends EventEmitter {
     return this.crypto.deriveSessionKey(peerPublicKey, opts);
   }
 
-  _storePeerSession(meta, { peerId, publicKey, sessionKey, epoch }) {
+  _deriveHandshakeSessionKey(meta, msg, agreedEpoch, localNonce, peerNonce) {
+    const staticDerived = this.crypto.deriveSessionKey(msg.publicKey, {
+      epoch: agreedEpoch,
+      info: `open-side-v1-session-key-epoch:${agreedEpoch}`
+    });
+
+    if (!meta.localEphemeralX25519 || !msg.ephemeralX25519PublicKey) {
+      return staticDerived;
+    }
+
+    let ephemeralSecret;
+    let ikm;
+    try {
+      const peerDer = Buffer.from(String(msg.ephemeralX25519PublicKey), 'hex');
+      const peerPubObj = crypto.createPublicKey({ key: peerDer, format: 'der', type: 'spki' });
+      if (peerPubObj.asymmetricKeyType !== 'x25519') {
+        throw new Error('Invalid ephemeral key type: expected x25519');
+      }
+      ephemeralSecret = crypto.diffieHellman({
+        privateKey: meta.localEphemeralX25519.privateKey,
+        publicKey: peerPubObj
+      });
+      ikm = Buffer.concat([ephemeralSecret, staticDerived]);
+      const nonces = [String(localNonce || ''), String(peerNonce || '')].sort();
+      const ephs = [meta.localEphemeralX25519.publicKeyHex, String(msg.ephemeralX25519PublicKey)].sort();
+      const salt = crypto.createHash('sha512').update(`${nonces.join(':')}|${ephs.join(':')}`, 'utf8').digest();
+      const info = Buffer.from(`open-side-v2-session-key-epoch:${agreedEpoch}`, 'utf8');
+      return Buffer.from(crypto.hkdfSync('sha512', ikm, salt, info, 32));
+    } finally {
+      if (Buffer.isBuffer(staticDerived)) staticDerived.fill(0);
+      if (Buffer.isBuffer(ephemeralSecret)) ephemeralSecret.fill(0);
+      if (Buffer.isBuffer(ikm)) ikm.fill(0);
+    }
+  }
+
+  _deriveRekeySessionKey(currentSessionKey, localNextEph, peerNextEphHex, targetEpoch) {
+    let ephSecret;
+    try {
+      const peerDer = Buffer.from(String(peerNextEphHex), 'hex');
+      const peerPubObj = crypto.createPublicKey({ key: peerDer, format: 'der', type: 'spki' });
+      if (peerPubObj.asymmetricKeyType !== 'x25519') {
+        throw new Error('Invalid rekey ephemeral key type: expected x25519');
+      }
+      ephSecret = crypto.diffieHellman({
+        privateKey: localNextEph.privateKey,
+        publicKey: peerPubObj
+      });
+      const info = Buffer.from(`open-side-v2-rekey-epoch:${targetEpoch}`, 'utf8');
+      return Buffer.from(crypto.hkdfSync('sha512', ephSecret, currentSessionKey, info, 32));
+    } finally {
+      if (Buffer.isBuffer(ephSecret)) ephSecret.fill(0);
+    }
+  }
+
+  _storePeerSession(meta, { peerId, publicKey, identityPublicKey, sessionKey, epoch }) {
     meta.handshakeState = 'ESTABLISHED';
     meta.peerId = peerId;
     meta.publicKey = publicKey;
+    meta.identityPublicKey = identityPublicKey || meta.identityPublicKey || null;
     meta.sessionKey = sessionKey;
     meta.epoch = epoch;
 
@@ -1169,6 +1509,7 @@ class P2PNode extends EventEmitter {
       peerId,
       nodeId: peerId,
       publicKey,
+      identityPublicKey: meta.identityPublicKey,
       sessionKey,
       epoch,
       socket: meta.socket,
@@ -1176,7 +1517,11 @@ class P2PNode extends EventEmitter {
       state: 'ESTABLISHED',
       direction: meta.direction,
       connectedAt: this._now(),
-      pendingRotation: null
+      pendingRotation: null,
+      choked: false,
+      peerChoking: false,
+      interested: false,
+      bitfield: null
     };
 
     const existing = this.peers.get(peerId);
@@ -1260,29 +1605,25 @@ class P2PNode extends EventEmitter {
       return;
     }
 
-    // TOFU (Trust-On-First-Use) Key Pinning
-    const pinnedKey = this.pinnedPeerKeys.get(msg.nodeId);
-    if (pinnedKey && pinnedKey !== msg.publicKey) {
-      this._failSocket(socket, new Error(`Handshake failed: TOFU key mismatch for peer ${msg.nodeId}`));
-      return;
-    }
-
     if (this.requireHandshakeSignature && (!msg.signature || !msg.identityPublicKey)) {
       this._failSocket(socket, new Error('Handshake failed: mandatory Ed25519 identity signature missing'));
       return;
     }
 
     if (msg.signature && msg.identityPublicKey && this.crypto && typeof this.crypto.verifyAttestation === 'function') {
-      const transcript = `${msg.nodeId}:${msg.publicKey}:${msg.epoch}:${msg.timestamp}:${msg.nonce}`;
-      const valid = this.crypto.verifyAttestation(transcript, undefined, msg.signature, msg.identityPublicKey);
+      const boundTranscript = `${msg.nodeId}:${msg.publicKey}:${msg.identityPublicKey}:${msg.ephemeralX25519PublicKey || ''}:${msg.epoch}:${msg.timestamp}:${msg.nonce}`;
+      const valid = this.crypto.verifyAttestation(boundTranscript, undefined, msg.signature, msg.identityPublicKey);
       if (!valid) {
         this._failSocket(socket, new Error('Handshake failed: invalid Ed25519 transcript signature'));
         return;
       }
     }
 
-    if (!pinnedKey) {
-      this.pinnedPeerKeys.set(msg.nodeId, msg.publicKey);
+    // TOFU (Trust-On-First-Use) Key Pinning binding nodeId <-> (publicKey, identityPublicKey)
+    const pinCheck = this._pinPeerKeys(msg.nodeId, msg.publicKey, msg.identityPublicKey || null);
+    if (!pinCheck.ok) {
+      this._failSocket(socket, pinCheck.error);
+      return;
     }
 
     let agreedEpoch = msg.epoch;
@@ -1290,9 +1631,15 @@ class P2PNode extends EventEmitter {
       agreedEpoch = msg.nodeId > this.nodeId ? msg.epoch : pending.epoch;
     }
 
+    if (!meta.localEphemeralX25519) {
+      meta.localEphemeralX25519 = this._generateEphemeralX25519();
+    }
+    const ackNonce = crypto.randomBytes(16).toString('hex');
+    const localNonceForKey = (pending && meta.localHandshakeNonce) ? meta.localHandshakeNonce : ackNonce;
+
     let sessionKey;
     try {
-      sessionKey = this._deriveEpochSessionKey(msg.publicKey, agreedEpoch);
+      sessionKey = this._deriveHandshakeSessionKey(meta, msg, agreedEpoch, localNonceForKey, msg.nonce);
     } catch (err) {
       this._failSocket(socket, err);
       return;
@@ -1303,22 +1650,26 @@ class P2PNode extends EventEmitter {
       nodeId: this.nodeId,
       publicKey: this.crypto.publicKey,
       identityPublicKey: this.crypto.identityPublicKeyHex,
+      ephemeralX25519PublicKey: meta.localEphemeralX25519.publicKeyHex,
+      peerNonce: msg.nonce,
+      peerEphemeralX25519PublicKey: msg.ephemeralX25519PublicKey || '',
       epoch: agreedEpoch,
       timestamp: this._now(),
-      nonce: crypto.randomBytes(16).toString('hex')
+      nonce: ackNonce
     };
     if (this.crypto && typeof this.crypto.signAttestation === 'function') {
-      const transcript = `${ack.nodeId}:${ack.publicKey}:${ack.epoch}:${ack.timestamp}:${ack.nonce}`;
+      const transcript = `${ack.nodeId}:${ack.publicKey}:${ack.identityPublicKey}:${ack.ephemeralX25519PublicKey}:${ack.epoch}:${ack.timestamp}:${ack.nonce}:${ack.peerNonce}:${ack.peerEphemeralX25519PublicKey}`;
       ack.signature = this.crypto.signAttestation(transcript);
     }
 
-    this._writeFrame(socket, ack).catch((err) => {
+    this._writeFrame(socket, ack, 'json').catch((err) => {
       this._failSocket(socket, err);
     });
 
     this._storePeerSession(meta, {
       peerId: msg.nodeId,
       publicKey: msg.publicKey,
+      identityPublicKey: msg.identityPublicKey || null,
       sessionKey,
       epoch: agreedEpoch
     });
@@ -1326,6 +1677,7 @@ class P2PNode extends EventEmitter {
     this.emit('peerConnected', {
       peerId: msg.nodeId,
       publicKey: msg.publicKey,
+      identityPublicKey: msg.identityPublicKey || null,
       epoch: agreedEpoch,
       socket
     });
@@ -1375,10 +1727,16 @@ class P2PNode extends EventEmitter {
       return;
     }
 
-    // TOFU (Trust-On-First-Use) Key Pinning
-    const pinnedKey = this.pinnedPeerKeys.get(msg.nodeId);
-    if (pinnedKey && pinnedKey !== msg.publicKey) {
-      this._failSocket(socket, new Error(`Handshake failed: TOFU key mismatch for peer ${msg.nodeId}`));
+    if (msg.peerNonce !== undefined && msg.peerNonce !== meta.localHandshakeNonce) {
+      this._failSocket(socket, new Error('Handshake ACK failed: peerNonce challenge mismatch'));
+      return;
+    }
+    if (
+      msg.peerEphemeralX25519PublicKey !== undefined &&
+      meta.localEphemeralX25519 &&
+      msg.peerEphemeralX25519PublicKey !== meta.localEphemeralX25519.publicKeyHex
+    ) {
+      this._failSocket(socket, new Error('Handshake ACK failed: peerEphemeralX25519PublicKey binding mismatch'));
       return;
     }
 
@@ -1388,16 +1746,19 @@ class P2PNode extends EventEmitter {
     }
 
     if (msg.signature && msg.identityPublicKey && this.crypto && typeof this.crypto.verifyAttestation === 'function') {
-      const transcript = `${msg.nodeId}:${msg.publicKey}:${msg.epoch}:${msg.timestamp}:${msg.nonce}`;
-      const valid = this.crypto.verifyAttestation(transcript, undefined, msg.signature, msg.identityPublicKey);
+      const boundAckTranscript = `${msg.nodeId}:${msg.publicKey}:${msg.identityPublicKey}:${msg.ephemeralX25519PublicKey || ''}:${msg.epoch}:${msg.timestamp}:${msg.nonce}:${msg.peerNonce || ''}:${msg.peerEphemeralX25519PublicKey || ''}`;
+      const valid = this.crypto.verifyAttestation(boundAckTranscript, undefined, msg.signature, msg.identityPublicKey);
       if (!valid) {
         this._failSocket(socket, new Error('Handshake failed: invalid Ed25519 transcript signature'));
         return;
       }
     }
 
-    if (!pinnedKey) {
-      this.pinnedPeerKeys.set(msg.nodeId, msg.publicKey);
+    // TOFU (Trust-On-First-Use) Key Pinning binding nodeId <-> (publicKey, identityPublicKey)
+    const pinCheck = this._pinPeerKeys(msg.nodeId, msg.publicKey, msg.identityPublicKey || null);
+    if (!pinCheck.ok) {
+      this._failSocket(socket, pinCheck.error);
+      return;
     }
 
     if (msg.epoch !== pending.epoch) {
@@ -1407,7 +1768,7 @@ class P2PNode extends EventEmitter {
 
     let sessionKey;
     try {
-      sessionKey = this._deriveEpochSessionKey(msg.publicKey, pending.epoch);
+      sessionKey = this._deriveHandshakeSessionKey(meta, msg, pending.epoch, meta.localHandshakeNonce, msg.nonce);
     } catch (err) {
       this._failSocket(socket, err);
       return;
@@ -1416,6 +1777,7 @@ class P2PNode extends EventEmitter {
     this._storePeerSession(meta, {
       peerId: msg.nodeId,
       publicKey: msg.publicKey,
+      identityPublicKey: msg.identityPublicKey || null,
       sessionKey,
       epoch: pending.epoch
     });
@@ -1426,6 +1788,7 @@ class P2PNode extends EventEmitter {
     this.emit('peerConnected', {
       peerId: msg.nodeId,
       publicKey: msg.publicKey,
+      identityPublicKey: msg.identityPublicKey || null,
       epoch: pending.epoch,
       socket
     });
@@ -1434,7 +1797,7 @@ class P2PNode extends EventEmitter {
   }
 
   /**
-   * Executes a live 2-way ephemeral ECDH + HKDF-SHA512 handshake over a connected socket.
+   * Executes a live 2-way ephemeral X25519 + static ECDH + HKDF-SHA512 handshake over a connected socket.
    * @param {net.Socket} socket
    * @param {string} [expectedPeerPublicKey]
    * @param {object} [options]
@@ -1487,6 +1850,10 @@ class P2PNode extends EventEmitter {
         timer.unref();
       }
 
+      meta.localEphemeralX25519 = this._generateEphemeralX25519();
+      const hsNonce = crypto.randomBytes(16).toString('hex');
+      meta.localHandshakeNonce = hsNonce;
+
       meta.pendingHandshake = {
         epoch,
         expectedPeerPublicKey: expectedPeerPublicKey || null,
@@ -1500,18 +1867,19 @@ class P2PNode extends EventEmitter {
         nodeId: this.nodeId,
         publicKey: this.crypto.publicKey,
         identityPublicKey: this.crypto.identityPublicKeyHex,
+        ephemeralX25519PublicKey: meta.localEphemeralX25519.publicKeyHex,
         epoch,
         timestamp: this._now(),
-        nonce: crypto.randomBytes(16).toString('hex')
+        nonce: hsNonce
       };
       if (this.crypto && typeof this.crypto.signAttestation === 'function') {
-        const transcript = `${handshakeFrame.nodeId}:${handshakeFrame.publicKey}:${handshakeFrame.epoch}:${handshakeFrame.timestamp}:${handshakeFrame.nonce}`;
+        const transcript = `${handshakeFrame.nodeId}:${handshakeFrame.publicKey}:${handshakeFrame.identityPublicKey}:${handshakeFrame.ephemeralX25519PublicKey}:${handshakeFrame.epoch}:${handshakeFrame.timestamp}:${handshakeFrame.nonce}`;
         handshakeFrame.signature = this.crypto.signAttestation(transcript);
       }
 
       this._recordHandshakeNonce(this.nodeId, handshakeFrame.nonce);
 
-      this._writeFrame(socket, handshakeFrame).catch((err) => {
+      this._writeFrame(socket, handshakeFrame, 'json').catch((err) => {
         if (meta.pendingHandshake) {
           this._failSocket(socket, err);
         }
@@ -1569,6 +1937,7 @@ class P2PNode extends EventEmitter {
 
   /**
    * Encrypts and sends a framed AES-256-GCM message bound with AAD and monotonic sequence nonce.
+   * Encapsulates senderId, msgType, and epoch inside the ciphertext with optional bucketed padding.
    * @param {string | net.Socket} peerIdOrSocket
    * @param {string} type
    * @param {any} payload
@@ -1592,26 +1961,39 @@ class P2PNode extends EventEmitter {
       throw new SocketDestroyedError(`Cannot send to peer ${peerId}: socket is destroyed`);
     }
 
-    const aad = `${this.nodeId}:${peerId}:${type}`;
-    const packet = this.crypto.encryptShard({ type, payload }, peer.sessionKey, {
-      aad,
+    const inner = {
+      senderId: this.nodeId,
+      type,
+      payload,
       epoch: peer.epoch
-    });
+    };
+
+    if (this.paddingBucketBytes > 0) {
+      const baseLen = Buffer.byteLength(JSON.stringify(inner), 'utf8');
+      const bucket = this.paddingBucketBytes;
+      const targetLen = Math.ceil((baseLen + 10) / bucket) * bucket;
+      const padLen = Math.max(0, targetLen - baseLen - 9);
+      if (padLen > 0) {
+        inner.pad = 'p'.repeat(padLen);
+      }
+    }
+
+    const aad = `${this.nodeId}:${peerId}:${peer.epoch}`;
+    const packet = this.crypto.encryptShard(inner, peer.sessionKey, { aad });
+    // Strip plaintext aad from wire packet so no metadata leaks outside ciphertext
+    const { aad: _omittedAad, ...wirePacket } = packet;
 
     const wireFrame = {
       kind: 'ENCRYPTED',
-      senderId: this.nodeId,
-      msgType: type,
-      epoch: peer.epoch,
-      packet
+      packet: wirePacket
     };
 
     await this._writeFrame(socket, wireFrame);
   }
 
   /**
-   * Initiates authenticated session key rotation with a connected peer, bumping epoch
-   * and deriving a fresh HKDF-SHA512 session key once acknowledged.
+   * Initiates authenticated ephemeral X25519 session key rotation with a connected peer,
+   * bumping epoch and deriving a forward-secret HKDF-SHA512 session key once acknowledged.
    * @param {string} peerId
    * @param {number} [newEpoch]
    * @param {object} [options]
@@ -1631,7 +2013,7 @@ class P2PNode extends EventEmitter {
       throw new RangeError(`Invalid newEpoch (${nextEpoch}): must be a safe integer greater than current epoch (${peer.epoch})`);
     }
 
-    const nextSessionKey = this._deriveEpochSessionKey(peer.publicKey, nextEpoch);
+    const localNextEph = this._generateEphemeralX25519();
     const timeoutMs = options.timeoutMs !== undefined ? options.timeoutMs : this.handshakeTimeoutMs;
 
     const ackPromise = new Promise((resolve, reject) => {
@@ -1647,7 +2029,9 @@ class P2PNode extends EventEmitter {
 
       peer.pendingRotation = {
         epoch: nextEpoch,
-        sessionKey: nextSessionKey,
+        localEphemeral: localNextEph,
+        previousSessionKey: peer.sessionKey,
+        previousEpoch: peer.epoch,
         resolve,
         reject,
         timer
@@ -1659,6 +2043,7 @@ class P2PNode extends EventEmitter {
       await this.sendEncryptedMessage(peerId, 'KEY_ROTATE', {
         nextEpoch,
         epoch: nextEpoch,
+        ephemeralX25519PublicKey: localNextEph.publicKeyHex,
         requestAck: true,
         timestamp: this._now()
       });
@@ -1675,116 +2060,216 @@ class P2PNode extends EventEmitter {
 
   _handleEncryptedFrame(socket, meta, frame) {
     const rejectEncrypted = (err) => {
+      const errSender = frame.senderId || meta.peerId;
       if (/Anti-replay|Replay detected|Timestamp/i.test(err.message)) {
-        this.emit('replayRejected', { senderId: frame.senderId, error: err, frame, socket });
+        this.emit('replayRejected', { senderId: errSender, error: err, frame, socket });
       }
-      this._emitWireError(err, { socket, frame, senderId: frame.senderId });
+      this._emitWireError(err, { socket, frame, senderId: errSender });
       if (this.destroyOnTamper && !socket.destroyed) {
         socket.destroy();
       }
     };
 
-    if (typeof frame.senderId !== 'string' || !frame.senderId || frame.senderId !== meta.peerId) {
-      rejectEncrypted(new Error('Invalid senderId in encrypted wire frame'));
-      return;
-    }
-    if (typeof frame.msgType !== 'string' || !frame.msgType) {
-      rejectEncrypted(new TypeError('Invalid msgType in encrypted wire frame'));
-      return;
-    }
-    if (!Number.isSafeInteger(frame.epoch) || frame.epoch < 0) {
-      rejectEncrypted(new RangeError('Invalid epoch in encrypted wire frame'));
-      return;
-    }
     if (!frame.packet || typeof frame.packet !== 'object') {
       rejectEncrypted(new TypeError('Missing encrypted packet in wire frame'));
       return;
     }
-    if (frame.packet.epoch !== undefined && frame.packet.epoch !== frame.epoch) {
-      rejectEncrypted(new Error('Encrypted packet epoch mismatch with wire frame epoch'));
+
+    const senderId = meta.peerId;
+    if (frame.senderId !== undefined && (typeof frame.senderId !== 'string' || !frame.senderId || frame.senderId !== senderId)) {
+      rejectEncrypted(new Error('Invalid senderId in encrypted wire frame'));
       return;
     }
-
-    const peer = this.peers.get(frame.senderId);
-    const activeEpoch = peer && peer.socket === socket ? peer.epoch : meta.epoch;
-    let decryptionKey = peer && peer.socket === socket ? peer.sessionKey : meta.sessionKey;
-    let matchedPendingRotation = false;
-
-    if (frame.epoch !== activeEpoch) {
-      if (
-        frame.msgType === 'KEY_ROTATE_ACK' &&
-        peer &&
-        peer.pendingRotation &&
-        frame.epoch === peer.pendingRotation.epoch
-      ) {
-        decryptionKey = peer.pendingRotation.sessionKey;
-        matchedPendingRotation = true;
-      } else {
-        rejectEncrypted(new Error(`Epoch mismatch: expected ${activeEpoch}, got ${frame.epoch}`));
+    if (frame.msgType !== undefined && (typeof frame.msgType !== 'string' || !frame.msgType)) {
+      rejectEncrypted(new TypeError('Invalid msgType in encrypted wire frame'));
+      return;
+    }
+    if (frame.epoch !== undefined) {
+      if (!Number.isSafeInteger(frame.epoch) || frame.epoch < 0) {
+        rejectEncrypted(new RangeError('Invalid epoch in encrypted wire frame'));
+        return;
+      }
+      if (frame.packet.epoch !== undefined && frame.packet.epoch !== frame.epoch) {
+        rejectEncrypted(new Error('Encrypted packet epoch mismatch with wire frame epoch'));
         return;
       }
     }
 
-    const expectedAad = `${frame.senderId}:${this.nodeId}:${frame.msgType}`;
-    let decrypted;
-    try {
-      decrypted = this.crypto.decryptShard(frame.packet, decryptionKey, {
-        validateReplay: true,
-        senderId: frame.senderId,
-        aad: expectedAad
-      });
-    } catch (err) {
-      rejectEncrypted(err);
-      return;
+    const peer = this.peers.get(senderId);
+    const activeEpoch = peer && peer.socket === socket ? peer.epoch : meta.epoch;
+    const activeKey = peer && peer.socket === socket ? peer.sessionKey : meta.sessionKey;
+    const now = this._now();
+
+    let decrypted = null;
+    let usedEpoch = activeEpoch;
+    let usedKey = activeKey;
+
+    if (frame.epoch !== undefined) {
+      // Explicit legacy outer epoch field path
+      if (frame.epoch !== activeEpoch) {
+        if (meta.previousSession && now <= meta.previousSession.expiresAt && frame.epoch === meta.previousSession.epoch) {
+          usedEpoch = meta.previousSession.epoch;
+          usedKey = meta.previousSession.sessionKey;
+        } else {
+          rejectEncrypted(new Error(`Epoch mismatch: expected ${activeEpoch}, got ${frame.epoch}`));
+          return;
+        }
+      }
+      const aadCandidates = frame.msgType !== undefined
+        ? [`${senderId}:${this.nodeId}:${frame.msgType}`, `${senderId}:${this.nodeId}:${usedEpoch}`]
+        : [`${senderId}:${this.nodeId}:${usedEpoch}`];
+
+      let lastErr;
+      for (const aad of aadCandidates) {
+        try {
+          decrypted = this.crypto.decryptShard(frame.packet, usedKey, {
+            validateReplay: true,
+            senderId,
+            aad
+          });
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (/Anti-replay|Replay detected|Timestamp/i.test(err.message)) {
+            break;
+          }
+        }
+      }
+      if (!decrypted) {
+        rejectEncrypted(lastErr);
+        return;
+      }
+    } else {
+      // Zero-metadata encapsulated wire format: try active session key, then dual-epoch grace session if active
+      try {
+        decrypted = this.crypto.decryptShard(frame.packet, activeKey, {
+          validateReplay: true,
+          senderId,
+          aad: `${senderId}:${this.nodeId}:${activeEpoch}`
+        });
+        usedEpoch = activeEpoch;
+        usedKey = activeKey;
+      } catch (primaryErr) {
+        if (
+          meta.previousSession &&
+          now <= meta.previousSession.expiresAt &&
+          !/Anti-replay|Replay detected|Timestamp/i.test(primaryErr.message)
+        ) {
+          try {
+            decrypted = this.crypto.decryptShard(frame.packet, meta.previousSession.sessionKey, {
+              validateReplay: true,
+              senderId,
+              aad: `${senderId}:${this.nodeId}:${meta.previousSession.epoch}`
+            });
+            usedEpoch = meta.previousSession.epoch;
+            usedKey = meta.previousSession.sessionKey;
+          } catch (graceErr) {
+            rejectEncrypted(graceErr);
+            return;
+          }
+        } else {
+          rejectEncrypted(primaryErr);
+          return;
+        }
+      }
     }
 
-    if (!decrypted || typeof decrypted !== 'object' || decrypted.type !== frame.msgType) {
+    if (!decrypted || typeof decrypted !== 'object' || typeof decrypted.type !== 'string' || !decrypted.type) {
+      rejectEncrypted(new Error('Invalid decrypted message structure'));
+      return;
+    }
+    if (frame.msgType !== undefined && decrypted.type !== frame.msgType) {
       rejectEncrypted(new Error('Inner decrypted message type mismatch with wire frame msgType'));
       return;
     }
+    if (decrypted.senderId !== undefined && decrypted.senderId !== senderId) {
+      rejectEncrypted(new Error('Inner decrypted senderId mismatch with authenticated socket'));
+      return;
+    }
+    if (decrypted.epoch !== undefined && decrypted.epoch !== usedEpoch) {
+      rejectEncrypted(new Error(`Inner decrypted epoch (${decrypted.epoch}) mismatch with active epoch (${usedEpoch})`));
+      return;
+    }
+
+    // Once peer proves it has switched to activeEpoch, immediately close dual-epoch grace window
+    if (usedEpoch === activeEpoch && meta.previousSession) {
+      meta.previousSession = null;
+    }
 
     const payload = decrypted.payload;
+
+    if (decrypted.type === 'STREAM_FRAME') {
+      this._handleEncryptedStreamPayload(socket, meta, payload);
+      return;
+    }
+
     this.emit('message', {
-      senderId: frame.senderId,
+      senderId,
       type: decrypted.type,
       payload,
-      epoch: frame.epoch,
+      epoch: usedEpoch,
       socket
     });
 
     if (decrypted.type === 'KEY_ROTATE') {
-      this._handleKeyRotate(socket, meta, frame.senderId, payload);
+      this._handleKeyRotate(socket, meta, senderId, payload);
       return;
     }
 
     if (decrypted.type === 'KEY_ROTATE_ACK') {
-      if (matchedPendingRotation && peer && peer.pendingRotation) {
+      if (peer && peer.pendingRotation && payload && payload.epoch === peer.pendingRotation.epoch) {
         const pendingRot = peer.pendingRotation;
+        let nextKey;
+        try {
+          if (payload.ephemeralX25519PublicKey && pendingRot.localEphemeral) {
+            nextKey = this._deriveRekeySessionKey(
+              pendingRot.previousSessionKey,
+              pendingRot.localEphemeral,
+              payload.ephemeralX25519PublicKey,
+              pendingRot.epoch
+            );
+          } else {
+            nextKey = this._deriveEpochSessionKey(peer.publicKey, pendingRot.epoch);
+          }
+        } catch (err) {
+          peer.pendingRotation = null;
+          clearTimeout(pendingRot.timer);
+          pendingRot.reject(err);
+          return;
+        }
         peer.pendingRotation = null;
         clearTimeout(pendingRot.timer);
+        meta.previousSession = {
+          epoch: pendingRot.previousEpoch,
+          sessionKey: pendingRot.previousSessionKey,
+          expiresAt: this._now() + this.keyRotationGraceMs
+        };
         peer.epoch = pendingRot.epoch;
-        peer.sessionKey = pendingRot.sessionKey;
+        peer.sessionKey = nextKey;
         meta.epoch = pendingRot.epoch;
-        meta.sessionKey = pendingRot.sessionKey;
-        this.emit('keyRotated', { peerId: frame.senderId, epoch: pendingRot.epoch });
-        pendingRot.resolve(pendingRot.sessionKey);
+        meta.sessionKey = nextKey;
+        this.emit('keyRotated', { peerId: senderId, epoch: pendingRot.epoch });
+        pendingRot.resolve(nextKey);
       }
       return;
     }
 
     if (decrypted.type === 'SHARD_DISPATCH') {
-      this._handleShardDispatch(socket, meta, frame.senderId, decryptionKey, payload);
+      this._handleShardDispatch(socket, meta, senderId, usedKey, payload);
       return;
     }
 
     if (decrypted.type === 'SHARD_RESULT') {
-      this._handleShardResult(frame.senderId, decryptionKey, payload);
+      this._handleShardResult(senderId, usedKey, payload);
       return;
     }
 
     if (decrypted.type === 'SHARD_REJECTED') {
-      this._handleShardRejected(frame.senderId, payload);
+      this._handleShardRejected(senderId, payload);
+      return;
     }
+
+    this._handleSwarmControlMessage(socket, meta, senderId, decrypted.type, payload);
   }
 
   _handleKeyRotate(socket, meta, senderId, payload) {
@@ -1794,6 +2279,7 @@ class P2PNode extends EventEmitter {
       return;
     }
     const currentEpoch = peer.epoch;
+    const currentKey = peer.sessionKey;
     const currentPub = peer.publicKey;
     const targetEpoch = payload && payload.nextEpoch !== undefined
       ? payload.nextEpoch
@@ -1805,28 +2291,142 @@ class P2PNode extends EventEmitter {
     }
 
     let nextKey;
+    let respNextEph = null;
     try {
-      nextKey = this._deriveEpochSessionKey(currentPub, targetEpoch);
+      if (payload && payload.ephemeralX25519PublicKey) {
+        respNextEph = this._generateEphemeralX25519();
+        nextKey = this._deriveRekeySessionKey(currentKey, respNextEph, payload.ephemeralX25519PublicKey, targetEpoch);
+      } else {
+        nextKey = this._deriveEpochSessionKey(currentPub, targetEpoch);
+      }
     } catch (err) {
       this._emitWireError(err, { socket, senderId });
       return;
     }
 
+    // Send ACK under currentEpoch BEFORE committing epoch bump so initiator can decrypt ACK and derive ephemeral nextKey
+    const sendAckPromise = (payload && payload.requestAck === true)
+      ? this.sendEncryptedMessage(peer.socket === socket ? senderId : socket, 'KEY_ROTATE_ACK', {
+          epoch: targetEpoch,
+          ...(respNextEph ? { ephemeralX25519PublicKey: respNextEph.publicKeyHex } : {})
+        })
+      : Promise.resolve();
+
+    meta.previousSession = {
+      epoch: currentEpoch,
+      sessionKey: currentKey,
+      expiresAt: this._now() + this.keyRotationGraceMs
+    };
     meta.epoch = targetEpoch;
     meta.sessionKey = nextKey;
-    if (peer) {
-      peer.epoch = targetEpoch;
-      peer.sessionKey = nextKey;
-    }
+    peer.epoch = targetEpoch;
+    peer.sessionKey = nextKey;
 
     this.emit('keyRotated', { peerId: senderId, epoch: targetEpoch });
 
-    if (payload && payload.requestAck === true) {
-      const target = peer && peer.socket === socket ? senderId : socket;
-      this.sendEncryptedMessage(target, 'KEY_ROTATE_ACK', { epoch: targetEpoch }).catch((err) => {
-        this._emitWireError(err, { socket, senderId });
-      });
+    sendAckPromise.catch((err) => {
+      this._emitWireError(err, { socket, senderId });
+    });
+  }
+
+  _handleSwarmControlMessage(socket, meta, senderId, msgType, payload) {
+    const peer = this.peers.get(senderId);
+    switch (msgType) {
+      case 'PEX_SYNC': {
+        const now = this._now();
+        const lastPex = this._pexRateLimits.get(senderId) || 0;
+        if (now - lastPex < DEFAULT_PEX_MIN_INTERVAL_MS) {
+          return;
+        }
+        this._pexRateLimits.set(senderId, now);
+        const added = Array.isArray(payload && payload.added)
+          ? payload.added.slice(0, MAX_PEX_PEERS_PER_SYNC)
+          : [];
+        const dropped = Array.isArray(payload && payload.dropped)
+          ? payload.dropped.slice(0, MAX_PEX_PEERS_PER_SYNC)
+          : [];
+        this.emit('pexSync', { peerId: senderId, added, dropped, socket });
+        break;
+      }
+      case 'CHOKE':
+        if (peer) peer.peerChoking = true;
+        this.emit('choke', { peerId: senderId, socket });
+        break;
+      case 'UNCHOKE':
+        if (peer) peer.peerChoking = false;
+        this.emit('unchoke', { peerId: senderId, socket });
+        break;
+      case 'INTERESTED':
+        if (peer) peer.interested = true;
+        this.emit('interested', { peerId: senderId, socket });
+        break;
+      case 'NOT_INTERESTED':
+        if (peer) peer.interested = false;
+        this.emit('notInterested', { peerId: senderId, socket });
+        break;
+      case 'HAVE_SHARD':
+        this.emit('haveShard', { peerId: senderId, shardId: payload && payload.shardId, index: payload && payload.index, socket });
+        break;
+      case 'BITFIELD':
+        if (peer && payload) peer.bitfield = payload.bitfield || null;
+        this.emit('bitfield', { peerId: senderId, bitfield: payload && payload.bitfield, socket });
+        break;
+      case 'CANCEL':
+        this.emit('cancelShard', { peerId: senderId, shardId: payload && payload.shardId, socket });
+        break;
+      default:
+        break;
     }
+  }
+
+  async sendPexSync(peerIdOrSocket, { added = [], dropped = [] } = {}) {
+    if (this.noPexShare) return false;
+    const sanitize = (list) => (Array.isArray(list) ? list : [])
+      .filter((p) => p && !p.noPexShare && typeof p.id === 'string' && p.id)
+      .slice(0, MAX_PEX_PEERS_PER_SYNC)
+      .map((p) => ({
+        id: p.id,
+        ...(p.address ? { address: p.address } : {}),
+        ...(p.port ? { port: p.port } : {}),
+        ...(p.flags !== undefined ? { flags: p.flags } : {})
+      }));
+    await this.sendEncryptedMessage(peerIdOrSocket, 'PEX_SYNC', {
+      added: sanitize(added),
+      dropped: Array.isArray(dropped) ? dropped.slice(0, MAX_PEX_PEERS_PER_SYNC) : []
+    });
+    return true;
+  }
+
+  async sendChoke(peerIdOrSocket) {
+    const resolved = this._resolvePeerTarget(peerIdOrSocket);
+    if (!resolved.error && resolved.peer) resolved.peer.choked = true;
+    await this.sendEncryptedMessage(peerIdOrSocket, 'CHOKE', {});
+  }
+
+  async sendUnchoke(peerIdOrSocket) {
+    const resolved = this._resolvePeerTarget(peerIdOrSocket);
+    if (!resolved.error && resolved.peer) resolved.peer.choked = false;
+    await this.sendEncryptedMessage(peerIdOrSocket, 'UNCHOKE', {});
+  }
+
+  async sendInterested(peerIdOrSocket) {
+    await this.sendEncryptedMessage(peerIdOrSocket, 'INTERESTED', {});
+  }
+
+  async sendNotInterested(peerIdOrSocket) {
+    await this.sendEncryptedMessage(peerIdOrSocket, 'NOT_INTERESTED', {});
+  }
+
+  async sendHaveShard(peerIdOrSocket, shardId, index) {
+    await this.sendEncryptedMessage(peerIdOrSocket, 'HAVE_SHARD', { shardId, index });
+  }
+
+  async sendBitfield(peerIdOrSocket, bitfield) {
+    await this.sendEncryptedMessage(peerIdOrSocket, 'BITFIELD', { bitfield });
+  }
+
+  async sendCancelShard(peerIdOrSocket, shardId) {
+    await this.sendEncryptedMessage(peerIdOrSocket, 'CANCEL', { shardId });
   }
 
   async _handleShardDispatch(socket, meta, senderId, sessionKey, payload) {
@@ -2278,6 +2878,7 @@ module.exports = {
   STREAM_FLAG_FIN,
   STREAM_FLAG_RST,
   STREAM_FLAG_MSG,
+  STREAM_FLAG_WINDOW_UPDATE,
   FrameTooLargeError,
   SocketDestroyedError,
   AlreadyListeningError,

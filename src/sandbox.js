@@ -10,9 +10,11 @@ const DEFAULT_MAX_CODE_LENGTH = 65536;
 const DEFAULT_VIRTUAL_TIMESTAMP = 1700000000000;
 const MAX_SERIALIZATION_DEPTH = 128;
 const MAX_OUTPUT_ARRAY_LENGTH = 5000000;
+const MAX_OUTPUT_COLLECTION_SIZE = 100000;
 const MAX_RECONSTRUCT_NODES = 5000000;
 const MAX_INPUT_BYTES = 1024 * 1024; // 1 MB
 const MAX_OUTPUT_BYTES = 2 * 1024 * 1024; // 2 MB
+const PRIVACY_MODES = new Set(['strict', 'balanced', 'local']);
 
 const INVISIBLE_CHAR_REGEX = /[\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF\u00AD\u180E]/g;
 const INVISIBLE_CHAR_TEST_REGEX = /[\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF\u00AD\u180E]/;
@@ -662,6 +664,72 @@ function readNumberEnd(code, start) {
 }
 
 /**
+ * Scans a regex literal starting at slashIdx, supporting both standard flat `[...]`
+ * character classes (e.g. `/[[]/`) and ES2024 `v`-flag nested classes (`[[...]]`).
+ */
+function scanRegexLiteral(code, slashIdx, options = {}) {
+  const decodeEscapes = Boolean(options && options.decodeEscapes);
+  const len = code.length;
+
+  const scanPass = (nestedCharClass) => {
+    let i = slashIdx + 1;
+    let out = '/';
+    let depth = 0;
+    let closed = false;
+
+    while (i < len) {
+      const rc = code[i];
+      if (isLineTerminator(rc)) {
+        return null;
+      }
+      if (rc === '\\') {
+        const esc = decodeEscapeSequence(code, i, { allowOctal: false, decodeSimple: false });
+        out += decodeEscapes ? esc.decoded : code.slice(i, esc.nextIdx);
+        i = esc.nextIdx;
+        continue;
+      }
+      if (rc === '[') {
+        if (nestedCharClass || depth === 0) {
+          depth += 1;
+        }
+      } else if (rc === ']' && depth > 0) {
+        depth -= 1;
+      } else if (rc === '/' && depth === 0) {
+        out += '/';
+        i += 1;
+        closed = true;
+        break;
+      }
+      out += rc;
+      i += 1;
+    }
+
+    if (!closed) {
+      return null;
+    }
+
+    const flagStart = i;
+    while (i < len && isIdentPart(code[i])) {
+      out += code[i];
+      i += 1;
+    }
+    const flags = code.slice(flagStart, i);
+    return { endIdx: i, text: out, flags };
+  };
+
+  const nestedRes = scanPass(true);
+  if (nestedRes && nestedRes.flags.includes('v')) {
+    return nestedRes;
+  }
+
+  const flatRes = scanPass(false);
+  if (!flatRes) {
+    throw new SyntaxError('Unterminated regular expression literal');
+  }
+  return flatRes;
+}
+
+/**
  * Normalizes JavaScript source code by decoding Unicode (\uXXXX, \u{...}),
  * hexadecimal (\xXX), and octal escape sequences outside comments/regex
  * backreferences, collapsing line continuations, and stripping invisible
@@ -800,41 +868,9 @@ function normalizeTaskCode(code) {
 
     // Regex literal vs division
     if (ch === '/' && canStartRegex(sigTokens)) {
-      out += '/';
-      i += 1;
-      let inCharClass = false;
-      let closedRegex = false;
-      while (i < len) {
-        const rc = code[i];
-        if (isLineTerminator(rc)) {
-          throw new SyntaxError('Unterminated regular expression literal');
-        }
-        if (rc === '\\') {
-          const esc = decodeEscapeSequence(code, i, { allowOctal: false, decodeSimple: false });
-          out += esc.decoded;
-          i = esc.nextIdx;
-          continue;
-        }
-        if (rc === '[') {
-          inCharClass = true;
-        } else if (rc === ']' && inCharClass) {
-          inCharClass = false;
-        } else if (rc === '/' && !inCharClass) {
-          out += '/';
-          i += 1;
-          closedRegex = true;
-          break;
-        }
-        out += rc;
-        i += 1;
-      }
-      if (!closedRegex) {
-        throw new SyntaxError('Unterminated regular expression literal');
-      }
-      while (i < len && isIdentPart(code[i])) {
-        out += code[i];
-        i += 1;
-      }
+      const regexInfo = scanRegexLiteral(code, i, { decodeEscapes: true });
+      out += regexInfo.text;
+      i = regexInfo.endIdx;
       recordSigToken({ type: 'RegExp', value: '' });
       continue;
     }
@@ -897,17 +933,10 @@ function normalizeTaskCode(code) {
     // Numbers
     if (isDigit(ch) || (ch === '.' && i + 1 < len && isDigit(code[i + 1]))) {
       const start = i;
-      while (i < len) {
-        if ((code[i] === 'e' || code[i] === 'E') && (code[i + 1] === '+' || code[i + 1] === '-')) {
-          i += 2;
-        } else if (isIdentPart(code[i]) || code[i] === '.') {
-          i += 1;
-        } else {
-          break;
-        }
-      }
-      out += code.slice(start, i);
-      recordSigToken({ type: 'Number', value: code.slice(start, i) });
+      i = readNumberEnd(code, i);
+      const numSlice = code.slice(start, i);
+      out += numSlice;
+      recordSigToken({ type: 'Number', value: numSlice });
       continue;
     }
 
@@ -1046,36 +1075,9 @@ function tokenizeTaskCode(code) {
 
     // Regex literal vs division
     if (ch === '/' && canStartRegex(tokens)) {
-      const start = i;
-      i += 1;
-      let inCharClass = false;
-      let closedRegex = false;
-      while (i < len) {
-        const rc = code[i];
-        if (isLineTerminator(rc)) {
-          throw new SyntaxError('Unterminated regular expression literal');
-        }
-        if (rc === '\\') {
-          const esc = decodeEscapeSequence(code, i, { allowOctal: false, decodeSimple: false });
-          i = esc.nextIdx;
-          continue;
-        }
-        if (rc === '[') {
-          inCharClass = true;
-        } else if (rc === ']' && inCharClass) {
-          inCharClass = false;
-        } else if (rc === '/' && !inCharClass) {
-          i += 1;
-          closedRegex = true;
-          break;
-        }
-        i += 1;
-      }
-      if (!closedRegex) {
-        throw new SyntaxError('Unterminated regular expression literal');
-      }
-      while (i < len && isIdentPart(code[i])) i += 1;
-      pushToken({ type: 'RegExp', value: code.slice(start, i) });
+      const regexInfo = scanRegexLiteral(code, i, { decodeEscapes: false });
+      i = regexInfo.endIdx;
+      pushToken({ type: 'RegExp', value: regexInfo.text });
       continue;
     }
 
@@ -1123,15 +1125,7 @@ function tokenizeTaskCode(code) {
     // Numeric literal (including hex/octal/binary/bigint/scientific)
     if (isDigit(ch) || (ch === '.' && i + 1 < len && isDigit(code[i + 1]))) {
       const start = i;
-      while (i < len) {
-        if ((code[i] === 'e' || code[i] === 'E') && (code[i + 1] === '+' || code[i + 1] === '-')) {
-          i += 2;
-        } else if (isIdentPart(code[i]) || code[i] === '.') {
-          i += 1;
-        } else {
-          break;
-        }
-      }
+      i = readNumberEnd(code, i);
       pushToken({ type: 'Number', value: code.slice(start, i) });
       continue;
     }
@@ -1839,6 +1833,9 @@ function computeDeterministicSeeds(shardId, encodedInput) {
 
 const REGEX_SOURCE_GETTER = Object.getOwnPropertyDescriptor(RegExp.prototype, 'source').get;
 const REGEX_FLAGS_GETTER = Object.getOwnPropertyDescriptor(RegExp.prototype, 'flags').get;
+const MAP_SIZE_GETTER = Object.getOwnPropertyDescriptor(Map.prototype, 'size').get;
+const SET_SIZE_GETTER = Object.getOwnPropertyDescriptor(Set.prototype, 'size').get;
+const ARRAY_BUFFER_BYTE_LENGTH_GETTER = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get;
 const TYPED_ARRAY_CONSTRUCTORS = {
   Int8Array,
   Uint8Array,
@@ -1861,26 +1858,41 @@ const TYPED_ARRAY_BUFFER_GETTER = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PR
 const TYPED_ARRAY_OFFSET_GETTER = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, 'byteOffset').get;
 const TYPED_ARRAY_LENGTH_GETTER = Object.getOwnPropertyDescriptor(TYPED_ARRAY_PROTO, 'byteLength').get;
 
+function trackReconstructBudget(state, bytesDelta) {
+  state.nodes += 1;
+  if (state.nodes > MAX_RECONSTRUCT_NODES) {
+    throw new RangeError(`Sandbox output exceeds maximum node count of ${MAX_RECONSTRUCT_NODES}`);
+  }
+  state.bytes += bytesDelta;
+  if (state.bytes > MAX_OUTPUT_BYTES) {
+    throw new RangeError(`Sandbox output exceeds maximum cumulative size of ${MAX_OUTPUT_BYTES} bytes`);
+  }
+}
+
 /**
  * Reconstructs a VM-realm execution output value safely into the host realm
- * without calling user-defined getters/methods (including Symbol.toStringTag)
+ * without calling user-defined getters/methods (including Symbol.toStringTag or iterators)
  * or leaking VM prototypes. Optionally sorts plain object keys canonically.
  */
-function reconstructInHostRealm(value, seen = new WeakSet(), depth = 0, sortKeys = true) {
+function reconstructInHostRealm(value, seen = new WeakSet(), depth = 0, sortKeys = true, state = { nodes: 0, bytes: 0 }) {
   if (depth > MAX_SERIALIZATION_DEPTH) {
     throw new RangeError('Sandbox output exceeds maximum nesting depth');
   }
   if (value === null || value === undefined) {
+    trackReconstructBudget(state, 4);
     return value;
   }
   const t = typeof value;
   if (t === 'string') {
-    if (Buffer.byteLength(value, 'utf8') > MAX_OUTPUT_BYTES) {
+    const byteLen = Buffer.byteLength(value, 'utf8');
+    if (byteLen > MAX_OUTPUT_BYTES) {
       throw new RangeError(`Sandbox output string exceeds maximum allowed size of ${MAX_OUTPUT_BYTES} bytes`);
     }
+    trackReconstructBudget(state, byteLen);
     return value;
   }
   if (t === 'boolean' || t === 'number' || t === 'bigint') {
+    trackReconstructBudget(state, t === 'bigint' ? value.toString().length + 8 : 8);
     return value;
   }
   if (t === 'function' || t === 'symbol') {
@@ -1897,20 +1909,28 @@ function reconstructInHostRealm(value, seen = new WeakSet(), depth = 0, sortKeys
       if (value.length > MAX_OUTPUT_ARRAY_LENGTH) {
         throw new RangeError(`Sandbox output array length exceeds maximum of ${MAX_OUTPUT_ARRAY_LENGTH}`);
       }
+      const presentKeys = Object.keys(value);
+      if (presentKeys.length > MAX_OUTPUT_COLLECTION_SIZE) {
+        throw new RangeError(`Sandbox output array element count exceeds maximum of ${MAX_OUTPUT_COLLECTION_SIZE}`);
+      }
+      trackReconstructBudget(state, 16);
       const arr = new Array(value.length);
-      for (let i = 0; i < value.length; i++) {
-        if (Object.prototype.hasOwnProperty.call(value, i)) {
-          const desc = Object.getOwnPropertyDescriptor(value, i);
-          if (desc && (typeof desc.get === 'function' || typeof desc.set === 'function')) {
-            throw new TypeError('Sandbox output cannot contain accessor properties');
-          }
-          arr[i] = reconstructInHostRealm(desc ? desc.value : undefined, seen, depth + 1, sortKeys);
+      for (let kIdx = 0; kIdx < presentKeys.length; kIdx++) {
+        const key = presentKeys[kIdx];
+        const idx = Number(key);
+        if (!Number.isInteger(idx) || idx < 0 || idx >= value.length || String(idx) !== key) {
+          continue;
         }
+        const desc = Object.getOwnPropertyDescriptor(value, key);
+        if (desc && (typeof desc.get === 'function' || typeof desc.set === 'function')) {
+          throw new TypeError('Sandbox output cannot contain accessor properties');
+        }
+        arr[idx] = reconstructInHostRealm(desc ? desc.value : undefined, seen, depth + 1, sortKeys, state);
       }
       return arr;
     }
 
-    // Check genuine built-in internal slots directly (never triggers Symbol.toStringTag getters)
+    // Check genuine built-in internal slots directly (never triggers Symbol.toStringTag or iterator getters)
     let dateMs;
     let isRealDate = false;
     try {
@@ -1920,6 +1940,7 @@ function reconstructInHostRealm(value, seen = new WeakSet(), depth = 0, sortKeys
       isRealDate = false;
     }
     if (isRealDate) {
+      trackReconstructBudget(state, 16);
       return new Date(dateMs);
     }
 
@@ -1934,54 +1955,80 @@ function reconstructInHostRealm(value, seen = new WeakSet(), depth = 0, sortKeys
       isRealRegex = false;
     }
     if (isRealRegex) {
+      trackReconstructBudget(state, Buffer.byteLength(regexSrc, 'utf8') + regexFlags.length + 16);
       return new RegExp(regexSrc, regexFlags);
     }
 
-    let mapIter = null;
+    let mapSize = -1;
     try {
-      mapIter = Map.prototype.entries.call(value);
+      mapSize = MAP_SIZE_GETTER.call(value);
     } catch {
-      mapIter = null;
+      mapSize = -1;
     }
-    if (mapIter !== null) {
-      const hostMap = new Map();
-      for (const entry of mapIter) {
-        hostMap.set(
-          reconstructInHostRealm(entry[0], seen, depth + 1, sortKeys),
-          reconstructInHostRealm(entry[1], seen, depth + 1, sortKeys)
-        );
+    if (mapSize >= 0) {
+      if (mapSize > MAX_OUTPUT_COLLECTION_SIZE) {
+        throw new RangeError(`Sandbox output Map size exceeds maximum of ${MAX_OUTPUT_COLLECTION_SIZE}`);
       }
+      trackReconstructBudget(state, 16);
+      const hostMap = new Map();
+      Map.prototype.forEach.call(value, (v, k) => {
+        hostMap.set(
+          reconstructInHostRealm(k, seen, depth + 1, sortKeys, state),
+          reconstructInHostRealm(v, seen, depth + 1, sortKeys, state)
+        );
+      });
       return hostMap;
     }
 
-    let setIter = null;
+    let setSize = -1;
     try {
-      setIter = Set.prototype.values.call(value);
+      setSize = SET_SIZE_GETTER.call(value);
     } catch {
-      setIter = null;
+      setSize = -1;
     }
-    if (setIter !== null) {
-      const hostSet = new Set();
-      for (const item of setIter) {
-        hostSet.add(reconstructInHostRealm(item, seen, depth + 1, sortKeys));
+    if (setSize >= 0) {
+      if (setSize > MAX_OUTPUT_COLLECTION_SIZE) {
+        throw new RangeError(`Sandbox output Set size exceeds maximum of ${MAX_OUTPUT_COLLECTION_SIZE}`);
       }
+      trackReconstructBudget(state, 16);
+      const hostSet = new Set();
+      Set.prototype.forEach.call(value, (item) => {
+        hostSet.add(reconstructInHostRealm(item, seen, depth + 1, sortKeys, state));
+      });
       return hostSet;
+    }
+
+    let abByteLen = -1;
+    try {
+      abByteLen = ARRAY_BUFFER_BYTE_LENGTH_GETTER.call(value);
+    } catch {
+      abByteLen = -1;
+    }
+    if (abByteLen >= 0) {
+      trackReconstructBudget(state, abByteLen);
+      return ArrayBuffer.prototype.slice.call(value, 0, abByteLen);
     }
 
     if (ArrayBuffer.isView(value)) {
       const taName = TYPED_ARRAY_TAG_GETTER.call(value);
+      const byteLen = TYPED_ARRAY_LENGTH_GETTER.call(value);
+      trackReconstructBudget(state, byteLen);
       if (taName && Object.prototype.hasOwnProperty.call(TYPED_ARRAY_CONSTRUCTORS, taName)) {
         const HostCtor = TYPED_ARRAY_CONSTRUCTORS[taName];
         const buf = TYPED_ARRAY_BUFFER_GETTER.call(value);
         const offset = TYPED_ARRAY_OFFSET_GETTER.call(value);
-        const byteLen = TYPED_ARRAY_LENGTH_GETTER.call(value);
         const copiedBuf = ArrayBuffer.prototype.slice.call(buf, offset, offset + byteLen);
         return new HostCtor(copiedBuf);
       }
+      throw new TypeError('Sandbox output contains unsupported ArrayBufferView');
     }
 
-    const out = {};
     const keys = sortKeys ? Object.keys(value).sort() : Object.keys(value);
+    if (keys.length > MAX_OUTPUT_COLLECTION_SIZE) {
+      throw new RangeError(`Sandbox output object key count exceeds maximum of ${MAX_OUTPUT_COLLECTION_SIZE}`);
+    }
+    trackReconstructBudget(state, 16);
+    const out = {};
     for (const key of keys) {
       if (key === '__proto__') continue;
       const desc = Object.getOwnPropertyDescriptor(value, key);
@@ -1989,8 +2036,12 @@ function reconstructInHostRealm(value, seen = new WeakSet(), depth = 0, sortKeys
       if (typeof desc.get === 'function' || typeof desc.set === 'function') {
         throw new TypeError('Sandbox output cannot contain accessor properties');
       }
+      state.bytes += Buffer.byteLength(key, 'utf8');
+      if (state.bytes > MAX_OUTPUT_BYTES) {
+        throw new RangeError(`Sandbox output exceeds maximum cumulative size of ${MAX_OUTPUT_BYTES} bytes`);
+      }
       Object.defineProperty(out, key, {
-        value: reconstructInHostRealm(desc.value, seen, depth + 1, sortKeys),
+        value: reconstructInHostRealm(desc.value, seen, depth + 1, sortKeys, state),
         enumerable: true,
         writable: true,
         configurable: true
@@ -2073,6 +2124,7 @@ const VM_BOOTSTRAP_CODE = `
 (function() {
   const encodedInput = globalThis.__os_encoded_input;
   const deterministic = Boolean(globalThis.__os_deterministic);
+  const strictPrivacy = Boolean(globalThis.__os_strict_privacy);
   const virtualNow = Number(globalThis.__os_virtual_now);
   let s0 = globalThis.__os_seed0 >>> 0;
   let s1 = globalThis.__os_seed1 >>> 0;
@@ -2081,6 +2133,7 @@ const VM_BOOTSTRAP_CODE = `
 
   delete globalThis.__os_encoded_input;
   delete globalThis.__os_deterministic;
+  delete globalThis.__os_strict_privacy;
   delete globalThis.__os_virtual_now;
   delete globalThis.__os_seed0;
   delete globalThis.__os_seed1;
@@ -2182,8 +2235,8 @@ const VM_BOOTSTRAP_CODE = `
   const decodedInput = decodeNode(jsonParse(encodedInput));
   globalThis.__os_input = deepFreeze(decodedInput, new NativeSet());
 
-  // Deterministic virtualization (Date, Math.random, performance, canonicalize)
-  if (deterministic) {
+  // Deterministic virtualization (Date, Math.random, performance, Intl, canonicalize)
+  if (deterministic || strictPrivacy) {
     if ((s0 | s1 | s2 | s3) === 0) {
       s0 = 0x9E3779B9;
       s1 = 0x243F6A88;
@@ -2232,12 +2285,78 @@ const VM_BOOTSTRAP_CODE = `
     NativeDate.prototype.toString = freeze(function toString() { return this.toUTCString(); });
     NativeDate.prototype.toDateString = freeze(function toDateString() { return this.toUTCString().slice(0, 16); });
     NativeDate.prototype.toTimeString = freeze(function toTimeString() { return this.toUTCString().slice(17); });
+    NativeDate.prototype.toLocaleString = freeze(function toLocaleString() { return this.toUTCString(); });
+    NativeDate.prototype.toLocaleDateString = freeze(function toLocaleDateString() { return this.toUTCString().slice(0, 16); });
+    NativeDate.prototype.toLocaleTimeString = freeze(function toLocaleTimeString() { return this.toUTCString().slice(17); });
     NativeDate.prototype.constructor = VirtualDate;
 
     globalThis.Date = freeze(VirtualDate);
     globalThis.performance = freeze({
       now: freeze(function now() { return 0; }),
       timeOrigin: virtualNow
+    });
+
+    const NativeIntl = globalThis.Intl;
+    const utcDtf = NativeIntl && typeof NativeIntl.DateTimeFormat === 'function'
+      ? new NativeIntl.DateTimeFormat('en-US', { timeZone: 'UTC', hour12: false })
+      : null;
+    const enNumberFmt = NativeIntl && typeof NativeIntl.NumberFormat === 'function'
+      ? new NativeIntl.NumberFormat('en-US')
+      : null;
+    const enCollator = NativeIntl && typeof NativeIntl.Collator === 'function'
+      ? new NativeIntl.Collator('en-US')
+      : null;
+
+    function VirtualDateTimeFormat() {
+      const api = {
+        format: freeze(function format(d) {
+          const dt = d === undefined ? new NativeDate(virtualNow) : new NativeDate(d);
+          return utcDtf ? utcDtf.format(dt) : dt.toUTCString();
+        }),
+        resolvedOptions: freeze(function resolvedOptions() {
+          return freeze({
+            locale: 'en-US',
+            calendar: 'gregory',
+            numberingSystem: 'latn',
+            timeZone: 'UTC'
+          });
+        })
+      };
+      return freeze(api);
+    }
+    VirtualDateTimeFormat.supportedLocalesOf = freeze(function supportedLocalesOf() { return freeze(['en-US']); });
+
+    function VirtualNumberFormat() {
+      const api = {
+        format: freeze(function format(n) {
+          return enNumberFmt ? enNumberFmt.format(n) : String(n);
+        }),
+        resolvedOptions: freeze(function resolvedOptions() {
+          return freeze({ locale: 'en-US', numberingSystem: 'latn', style: 'decimal' });
+        })
+      };
+      return freeze(api);
+    }
+    VirtualNumberFormat.supportedLocalesOf = freeze(function supportedLocalesOf() { return freeze(['en-US']); });
+
+    function VirtualCollator() {
+      const api = {
+        compare: freeze(function compare(a, b) {
+          return enCollator ? enCollator.compare(a, b) : (String(a) < String(b) ? -1 : (String(a) > String(b) ? 1 : 0));
+        }),
+        resolvedOptions: freeze(function resolvedOptions() {
+          return freeze({ locale: 'en-US', usage: 'sort', sensitivity: 'variant' });
+        })
+      };
+      return freeze(api);
+    }
+    VirtualCollator.supportedLocalesOf = freeze(function supportedLocalesOf() { return freeze(['en-US']); });
+
+    globalThis.Intl = freeze({
+      DateTimeFormat: freeze(VirtualDateTimeFormat),
+      NumberFormat: freeze(VirtualNumberFormat),
+      Collator: freeze(VirtualCollator),
+      getCanonicalLocales: freeze(function getCanonicalLocales() { return freeze(['en-US']); })
     });
   }
 
@@ -2297,8 +2416,25 @@ const VM_BOOTSTRAP_CODE = `
     globalThis.Promise.prototype,
     FnProto
   ];
+  try { protos.push(Obj.getPrototypeOf(new globalThis.Map().entries())); } catch {}
+  try { protos.push(Obj.getPrototypeOf(new NativeSet().values())); } catch {}
+  try { protos.push(Obj.getPrototypeOf([].values())); } catch {}
+  try {
+    if (globalThis.Symbol && globalThis.Symbol.iterator) {
+      protos.push(Obj.getPrototypeOf(''[globalThis.Symbol.iterator]()));
+    }
+  } catch {}
+  try {
+    if (typeof globalThis.Uint8Array === 'function') {
+      protos.push(Obj.getPrototypeOf(globalThis.Uint8Array.prototype));
+      protos.push(globalThis.Uint8Array.prototype);
+    }
+    if (typeof globalThis.ArrayBuffer === 'function') {
+      protos.push(globalThis.ArrayBuffer.prototype);
+    }
+  } catch {}
   for (let i = 0; i < protos.length; i++) {
-    freeze(protos[i]);
+    if (protos[i]) freeze(protos[i]);
   }
 
   const ctors = [
@@ -2337,96 +2473,202 @@ const { parentPort, workerData } = require('node:worker_threads');
 const vm = require('node:vm');
 
 const MAX_DEPTH = ${MAX_SERIALIZATION_DEPTH};
+const MAX_NODES = ${MAX_RECONSTRUCT_NODES};
+const MAX_COL = ${MAX_OUTPUT_COLLECTION_SIZE};
+const MAX_BYTES = ${MAX_OUTPUT_BYTES};
+const MAX_ARR = ${MAX_OUTPUT_ARRAY_LENGTH};
 const REGEX_SRC = Object.getOwnPropertyDescriptor(RegExp.prototype, 'source').get;
 const REGEX_FLG = Object.getOwnPropertyDescriptor(RegExp.prototype, 'flags').get;
+const MAP_SIZE = Object.getOwnPropertyDescriptor(Map.prototype, 'size').get;
+const SET_SIZE = Object.getOwnPropertyDescriptor(Set.prototype, 'size').get;
+const AB_LEN = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get;
 const TA_CTORS = {
-  '[object Int8Array]': Int8Array,
-  '[object Uint8Array]': Uint8Array,
-  '[object Uint8ClampedArray]': Uint8ClampedArray,
-  '[object Int16Array]': Int16Array,
-  '[object Uint16Array]': Uint16Array,
-  '[object Int32Array]': Int32Array,
-  '[object Uint32Array]': Uint32Array,
-  '[object Float32Array]': Float32Array,
-  '[object Float64Array]': Float64Array,
-  '[object BigInt64Array]': BigInt64Array,
-  '[object BigUint64Array]': BigUint64Array
+  Int8Array,
+  Uint8Array,
+  Uint8ClampedArray,
+  Int16Array,
+  Uint16Array,
+  Int32Array,
+  Uint32Array,
+  Float32Array,
+  Float64Array,
+  BigInt64Array,
+  BigUint64Array
 };
-const TA_BUF = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'buffer').get;
-const TA_OFF = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'byteOffset').get;
-const TA_LEN = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'byteLength').get;
+if (typeof Float16Array === 'function') {
+  TA_CTORS.Float16Array = Float16Array;
+}
+const TA_PROTO = Object.getPrototypeOf(Uint8Array.prototype);
+const TA_TAG = Object.getOwnPropertyDescriptor(TA_PROTO, Symbol.toStringTag).get;
+const TA_BUF = Object.getOwnPropertyDescriptor(TA_PROTO, 'buffer').get;
+const TA_OFF = Object.getOwnPropertyDescriptor(TA_PROTO, 'byteOffset').get;
+const TA_LEN = Object.getOwnPropertyDescriptor(TA_PROTO, 'byteLength').get;
 
-function toHost(val, seen = new WeakSet(), depth = 0) {
-  if (depth > MAX_DEPTH) throw new RangeError('Sandbox output exceeds maximum nesting depth');
-  if (val === null || val === undefined) return val;
-  const t = typeof val;
-  if (t === 'string') {
-    if (Buffer.byteLength(val, 'utf8') > ${MAX_OUTPUT_BYTES}) {
-      throw new RangeError('Sandbox output string exceeds maximum allowed size of ${MAX_OUTPUT_BYTES} bytes');
+function trackBudget(state, bytesDelta) {
+  state.nodes += 1;
+  if (state.nodes > MAX_NODES) throw new RangeError('Sandbox output exceeds maximum node count');
+  state.bytes += bytesDelta;
+  if (state.bytes > MAX_BYTES) throw new RangeError('Sandbox output exceeds maximum cumulative size of ' + MAX_BYTES + ' bytes');
+}
+
+function safeReadErrProp(obj, prop) {
+  let cur = obj;
+  let hops = 0;
+  while (cur && typeof cur === 'object' && hops < 8) {
+    const desc = Object.getOwnPropertyDescriptor(cur, prop);
+    if (desc) {
+      if ('value' in desc && typeof desc.value === 'string') return desc.value;
+      return undefined;
     }
+    cur = Object.getPrototypeOf(cur);
+    hops += 1;
+  }
+  return undefined;
+}
+
+function extractWorkerError(err) {
+  let errorName = 'Error';
+  let error = 'Worker sandbox execution failed';
+  let errorCode;
+  try {
+    if (err && typeof err === 'object') {
+      const readName = safeReadErrProp(err, 'name');
+      const readMsg = safeReadErrProp(err, 'message');
+      const readCode = safeReadErrProp(err, 'code');
+      if (readName !== undefined) errorName = readName;
+      if (readMsg !== undefined) error = readMsg;
+      if (readCode !== undefined) errorCode = readCode;
+    } else {
+      error = String(err);
+    }
+  } catch {
+    error = 'Worker execution failed with unreadable error';
+  }
+  return { errorName, error, errorCode };
+}
+
+function toHost(val, seen = new WeakSet(), depth = 0, state = { nodes: 0, bytes: 0 }) {
+  if (depth > MAX_DEPTH) throw new RangeError('Sandbox output exceeds maximum nesting depth');
+  if (val === null || val === undefined) {
+    trackBudget(state, 4);
     return val;
   }
-  if (t === 'boolean' || t === 'number' || t === 'bigint') return val;
+  const t = typeof val;
+  if (t === 'string') {
+    const bl = Buffer.byteLength(val, 'utf8');
+    if (bl > MAX_BYTES) {
+      throw new RangeError('Sandbox output string exceeds maximum allowed size of ' + MAX_BYTES + ' bytes');
+    }
+    trackBudget(state, bl);
+    return val;
+  }
+  if (t === 'boolean' || t === 'number' || t === 'bigint') {
+    trackBudget(state, t === 'bigint' ? val.toString().length + 8 : 8);
+    return val;
+  }
   if (t === 'function' || t === 'symbol') throw new TypeError('Sandbox output cannot contain ' + t + ' values');
   if (seen.has(val)) throw new TypeError('Sandbox output contains circular references');
   seen.add(val);
   try {
     if (Array.isArray(val)) {
-      if (val.length > ${MAX_OUTPUT_ARRAY_LENGTH}) {
-        throw new RangeError('Sandbox output array length exceeds maximum of ${MAX_OUTPUT_ARRAY_LENGTH}');
+      if (val.length > MAX_ARR) {
+        throw new RangeError('Sandbox output array length exceeds maximum of ' + MAX_ARR);
       }
+      const presentKeys = Object.keys(val);
+      if (presentKeys.length > MAX_COL) {
+        throw new RangeError('Sandbox output array element count exceeds maximum of ' + MAX_COL);
+      }
+      trackBudget(state, 16);
       const arr = new Array(val.length);
-      for (let i = 0; i < val.length; i++) {
-        if (Object.prototype.hasOwnProperty.call(val, i)) {
-          const desc = Object.getOwnPropertyDescriptor(val, i);
-          if (desc && typeof desc.get === 'function') throw new TypeError('Sandbox output cannot contain accessor properties');
-          arr[i] = toHost(desc ? desc.value : undefined, seen, depth + 1);
+      for (let kIdx = 0; kIdx < presentKeys.length; kIdx++) {
+        const key = presentKeys[kIdx];
+        const idx = Number(key);
+        if (!Number.isInteger(idx) || idx < 0 || idx >= val.length || String(idx) !== key) continue;
+        const desc = Object.getOwnPropertyDescriptor(val, key);
+        if (desc && (typeof desc.get === 'function' || typeof desc.set === 'function')) {
+          throw new TypeError('Sandbox output cannot contain accessor properties');
         }
+        arr[idx] = toHost(desc ? desc.value : undefined, seen, depth + 1, state);
       }
       return arr;
     }
-    const tag = Object.prototype.toString.call(val);
-    if (tag === '[object Date]') {
-      try { return new Date(Date.prototype.getTime.call(val)); } catch {}
+
+    let dateMs;
+    let isRealDate = false;
+    try { dateMs = Date.prototype.getTime.call(val); isRealDate = true; } catch { isRealDate = false; }
+    if (isRealDate) {
+      trackBudget(state, 16);
+      return new Date(dateMs);
     }
-    if (tag === '[object RegExp]') {
-      try { return new RegExp(REGEX_SRC.call(val), REGEX_FLG.call(val)); } catch {}
+
+    let regexSrc;
+    let regexFlags;
+    let isRealRegex = false;
+    try { regexSrc = REGEX_SRC.call(val); regexFlags = REGEX_FLG.call(val); isRealRegex = true; } catch { isRealRegex = false; }
+    if (isRealRegex) {
+      trackBudget(state, Buffer.byteLength(regexSrc, 'utf8') + regexFlags.length + 16);
+      return new RegExp(regexSrc, regexFlags);
     }
-    if (tag === '[object Map]') {
-      try {
-        const m = new Map();
-        for (const [k, v] of Map.prototype.entries.call(val)) {
-          m.set(toHost(k, seen, depth + 1), toHost(v, seen, depth + 1));
-        }
-        return m;
-      } catch {}
+
+    let mapSize = -1;
+    try { mapSize = MAP_SIZE.call(val); } catch { mapSize = -1; }
+    if (mapSize >= 0) {
+      if (mapSize > MAX_COL) throw new RangeError('Sandbox output Map size exceeds maximum of ' + MAX_COL);
+      trackBudget(state, 16);
+      const m = new Map();
+      Map.prototype.forEach.call(val, (v, k) => {
+        m.set(toHost(k, seen, depth + 1, state), toHost(v, seen, depth + 1, state));
+      });
+      return m;
     }
-    if (tag === '[object Set]') {
-      try {
-        const s = new Set();
-        for (const item of Set.prototype.values.call(val)) {
-          s.add(toHost(item, seen, depth + 1));
-        }
-        return s;
-      } catch {}
+
+    let setSize = -1;
+    try { setSize = SET_SIZE.call(val); } catch { setSize = -1; }
+    if (setSize >= 0) {
+      if (setSize > MAX_COL) throw new RangeError('Sandbox output Set size exceeds maximum of ' + MAX_COL);
+      trackBudget(state, 16);
+      const s = new Set();
+      Set.prototype.forEach.call(val, (item) => {
+        s.add(toHost(item, seen, depth + 1, state));
+      });
+      return s;
     }
-    if (ArrayBuffer.isView(val) && Object.prototype.hasOwnProperty.call(TA_CTORS, tag)) {
-      const C = TA_CTORS[tag];
-      const buf = TA_BUF.call(val);
-      const off = TA_OFF.call(val);
+
+    let abLen = -1;
+    try { abLen = AB_LEN.call(val); } catch { abLen = -1; }
+    if (abLen >= 0) {
+      trackBudget(state, abLen);
+      return ArrayBuffer.prototype.slice.call(val, 0, abLen);
+    }
+
+    if (ArrayBuffer.isView(val)) {
+      const taName = TA_TAG.call(val);
       const len = TA_LEN.call(val);
-      return new C(ArrayBuffer.prototype.slice.call(buf, off, off + len));
+      trackBudget(state, len);
+      if (taName && Object.prototype.hasOwnProperty.call(TA_CTORS, taName)) {
+        const C = TA_CTORS[taName];
+        const buf = TA_BUF.call(val);
+        const off = TA_OFF.call(val);
+        return new C(ArrayBuffer.prototype.slice.call(buf, off, off + len));
+      }
+      throw new TypeError('Sandbox output contains unsupported ArrayBufferView');
     }
+
+    const keys = Object.keys(val).sort();
+    if (keys.length > MAX_COL) throw new RangeError('Sandbox output object key count exceeds maximum of ' + MAX_COL);
+    trackBudget(state, 16);
     const out = {};
-    for (const k of Object.keys(val).sort()) {
+    for (const k of keys) {
       if (k === '__proto__') continue;
       const desc = Object.getOwnPropertyDescriptor(val, k);
       if (!desc) continue;
       if (typeof desc.get === 'function' || typeof desc.set === 'function') {
         throw new TypeError('Sandbox output cannot contain accessor properties');
       }
+      state.bytes += Buffer.byteLength(k, 'utf8');
+      if (state.bytes > MAX_BYTES) throw new RangeError('Sandbox output exceeds maximum cumulative size of ' + MAX_BYTES + ' bytes');
       Object.defineProperty(out, k, {
-        value: toHost(desc.value, seen, depth + 1),
+        value: toHost(desc.value, seen, depth + 1, state),
         enumerable: true,
         writable: true,
         configurable: true
@@ -2436,6 +2678,44 @@ function toHost(val, seen = new WeakSet(), depth = 0) {
   } finally {
     seen.delete(val);
   }
+}
+
+function runShardInFreshContext(payload) {
+  const ctx = vm.createContext(Object.create(null), {
+    name: 'openside-worker-shard',
+    codeGeneration: { strings: false, wasm: false },
+    microtaskMode: 'afterEvaluate'
+  });
+  ctx.__os_encoded_input = payload.encodedInput;
+  ctx.__os_deterministic = payload.deterministic;
+  ctx.__os_strict_privacy = Boolean(payload.strictPrivacy);
+  ctx.__os_virtual_now = payload.virtualTimestamp;
+  ctx.__os_seed0 = payload.seed0;
+  ctx.__os_seed1 = payload.seed1;
+  ctx.__os_seed2 = payload.seed2;
+  ctx.__os_seed3 = payload.seed3;
+
+  vm.runInContext(payload.bootstrapCode, ctx, { displayErrors: false });
+
+  const script = new vm.Script(
+    '"use strict";\\n(function(data) {\\n' +
+      payload.taskCode +
+      '\\n})((() => { const v = __os_input; delete globalThis.__os_input; return v; })());',
+    { filename: 'openside-shard.js' }
+  );
+
+  const startNs = process.hrtime.bigint();
+  const rawOutput = script.runInContext(ctx, {
+    timeout: payload.timeoutMs,
+    breakOnSigint: true,
+    displayErrors: false
+  });
+  const elapsedMs = Number(process.hrtime.bigint() - startNs) / 1e6;
+  const executionTimeMs = payload.strictPrivacy
+    ? Math.max(10, Math.ceil(elapsedMs / 10) * 10)
+    : (Number(elapsedMs.toFixed(4)) || 0.0001);
+  const output = toHost(rawOutput);
+  return { output, executionTimeMs };
 }
 
 if (workerData && workerData.isPoolWorker) {
@@ -2451,38 +2731,7 @@ if (workerData && workerData.isPoolWorker) {
     }
     if (msg.type === 'EXECUTE') {
       try {
-        const ctx = vm.createContext(Object.create(null), {
-          name: 'openside-worker-shard',
-          codeGeneration: { strings: false, wasm: false },
-          microtaskMode: 'afterEvaluate'
-        });
-        ctx.__os_encoded_input = msg.encodedInput;
-        ctx.__os_deterministic = msg.deterministic;
-        ctx.__os_virtual_now = msg.virtualTimestamp;
-        ctx.__os_seed0 = msg.seed0;
-        ctx.__os_seed1 = msg.seed1;
-        ctx.__os_seed2 = msg.seed2;
-        ctx.__os_seed3 = msg.seed3;
-
-        vm.runInContext(msg.bootstrapCode, ctx, { displayErrors: false });
-
-        const script = new vm.Script(
-          '"use strict";\\n(function(data) {\\n' +
-            msg.taskCode +
-            '\\n})((() => { const v = __os_input; delete globalThis.__os_input; return v; })());',
-          { filename: 'openside-shard.js' }
-        );
-
-        const startNs = process.hrtime.bigint();
-        const rawOutput = script.runInContext(ctx, {
-          timeout: msg.timeoutMs,
-          breakOnSigint: true,
-          displayErrors: false
-        });
-        const elapsedMs = Number(process.hrtime.bigint() - startNs) / 1e6;
-        const executionTimeMs = Number(elapsedMs.toFixed(4)) || 0.0001;
-        const output = toHost(rawOutput);
-
+        const { output, executionTimeMs } = runShardInFreshContext(msg);
         try {
           parentPort.postMessage({
             id: msg.id,
@@ -2492,70 +2741,28 @@ if (workerData && workerData.isPoolWorker) {
             executionTimeMs
           });
         } catch (cloneErr) {
+          const info = extractWorkerError(cloneErr);
           parentPort.postMessage({
             id: msg.id,
             ok: false,
-            errorName: (cloneErr && cloneErr.name) || 'Error',
-            error: 'Output serialization failed: ' + ((cloneErr && cloneErr.message) || String(cloneErr))
+            errorName: info.errorName,
+            error: 'Output serialization failed: ' + info.error
           });
         }
       } catch (err) {
-        let errorName = 'Error';
-        let error = 'Worker sandbox execution failed';
-        let errorCode;
-        try {
-          if (err && typeof err === 'object') {
-            const nDesc = Object.getOwnPropertyDescriptor(err, 'name');
-            const mDesc = Object.getOwnPropertyDescriptor(err, 'message');
-            const cDesc = Object.getOwnPropertyDescriptor(err, 'code');
-            errorName = (nDesc && typeof nDesc.value === 'string') ? nDesc.value : (typeof err.name === 'string' ? err.name : 'Error');
-            error = (mDesc && typeof mDesc.value === 'string') ? mDesc.value : (typeof err.message === 'string' ? err.message : String(err));
-            if (cDesc && typeof cDesc.value === 'string') errorCode = cDesc.value;
-          } else {
-            error = String(err);
-          }
-        } catch {
-          error = 'Worker execution failed with unreadable error';
-        }
-        parentPort.postMessage({ id: msg.id, ok: false, errorName, error, errorCode });
+        const info = extractWorkerError(err);
+        parentPort.postMessage({ id: msg.id, ok: false, errorName: info.errorName, error: info.error, errorCode: info.errorCode });
+      } finally {
+        msg.encodedInput = null;
+        msg.taskCode = null;
+        msg.bootstrapCode = null;
       }
     }
   });
   parentPort.postMessage({ type: 'READY' });
 } else {
   try {
-    const ctx = vm.createContext(Object.create(null), {
-      name: 'openside-worker-shard',
-      codeGeneration: { strings: false, wasm: false },
-      microtaskMode: 'afterEvaluate'
-    });
-    ctx.__os_encoded_input = workerData.encodedInput;
-    ctx.__os_deterministic = workerData.deterministic;
-    ctx.__os_virtual_now = workerData.virtualTimestamp;
-    ctx.__os_seed0 = workerData.seed0;
-    ctx.__os_seed1 = workerData.seed1;
-    ctx.__os_seed2 = workerData.seed2;
-    ctx.__os_seed3 = workerData.seed3;
-
-    vm.runInContext(workerData.bootstrapCode, ctx, { displayErrors: false });
-
-    const script = new vm.Script(
-      '"use strict";\\n(function(data) {\\n' +
-        workerData.taskCode +
-        '\\n})((() => { const v = __os_input; delete globalThis.__os_input; return v; })());',
-      { filename: 'openside-shard.js' }
-    );
-
-    const startNs = process.hrtime.bigint();
-    const rawOutput = script.runInContext(ctx, {
-      timeout: workerData.timeoutMs,
-      breakOnSigint: true,
-      displayErrors: false
-    });
-    const elapsedMs = Number(process.hrtime.bigint() - startNs) / 1e6;
-    const executionTimeMs = Number(elapsedMs.toFixed(4)) || 0.0001;
-    const output = toHost(rawOutput);
-
+    const { output, executionTimeMs } = runShardInFreshContext(workerData);
     try {
       parentPort.postMessage({
         ok: true,
@@ -2564,31 +2771,22 @@ if (workerData && workerData.isPoolWorker) {
         executionTimeMs
       });
     } catch (cloneErr) {
+      const info = extractWorkerError(cloneErr);
       parentPort.postMessage({
         ok: false,
-        errorName: (cloneErr && cloneErr.name) || 'Error',
-        error: 'Output serialization failed: ' + ((cloneErr && cloneErr.message) || String(cloneErr))
+        errorName: info.errorName,
+        error: 'Output serialization failed: ' + info.error
       });
     }
   } catch (err) {
-    let errorName = 'Error';
-    let error = 'Worker sandbox execution failed';
-    let errorCode;
-    try {
-      if (err && typeof err === 'object') {
-        const nDesc = Object.getOwnPropertyDescriptor(err, 'name');
-        const mDesc = Object.getOwnPropertyDescriptor(err, 'message');
-        const cDesc = Object.getOwnPropertyDescriptor(err, 'code');
-        errorName = (nDesc && typeof nDesc.value === 'string') ? nDesc.value : (typeof err.name === 'string' ? err.name : 'Error');
-        error = (mDesc && typeof mDesc.value === 'string') ? mDesc.value : (typeof err.message === 'string' ? err.message : String(err));
-        if (cDesc && typeof cDesc.value === 'string') errorCode = cDesc.value;
-      } else {
-        error = String(err);
-      }
-    } catch {
-      error = 'Worker execution failed with unreadable error';
+    const info = extractWorkerError(err);
+    parentPort.postMessage({ ok: false, errorName: info.errorName, error: info.error, errorCode: info.errorCode });
+  } finally {
+    if (workerData && typeof workerData === 'object') {
+      workerData.encodedInput = null;
+      workerData.taskCode = null;
+      workerData.bootstrapCode = null;
     }
-    parentPort.postMessage({ ok: false, errorName, error, errorCode });
   }
 }
 `;
@@ -2613,8 +2811,14 @@ class StandbyWorkerPool {
     this.idleTimeoutMs = opts.idleTimeoutMs !== undefined ? Math.max(1000, opts.idleTimeoutMs) : 10000;
     this.memoryLimitMb = opts.memoryLimitMb !== undefined ? opts.memoryLimitMb : DEFAULT_MAX_MEMORY_MB;
     this.maxExecutionMs = opts.maxExecutionMs !== undefined ? opts.maxExecutionMs : DEFAULT_MAX_EXECUTION_MS;
+    this.maxCodeLength = opts.maxCodeLength !== undefined ? opts.maxCodeLength : DEFAULT_MAX_CODE_LENGTH;
     this.deterministic = opts.deterministic !== undefined ? Boolean(opts.deterministic) : true;
     this.virtualTimestamp = opts.virtualTimestamp !== undefined ? opts.virtualTimestamp : DEFAULT_VIRTUAL_TIMESTAMP;
+    this.privacyMode = opts.privacyMode !== undefined ? opts.privacyMode : 'balanced';
+    if (!PRIVACY_MODES.has(this.privacyMode)) {
+      throw new RangeError("Invalid privacyMode: must be 'strict', 'balanced', or 'local'");
+    }
+    this.maxQueueSize = Number.isSafeInteger(opts.maxQueueSize) && opts.maxQueueSize >= 0 ? opts.maxQueueSize : 1000;
 
     this._workers = new Set();
     this._idleWorkers = [];
@@ -2755,7 +2959,7 @@ class StandbyWorkerPool {
     this._workers.delete(workerEntry);
     workerEntry.worker.terminate().catch(() => {});
 
-    if (this._workers.size < this.minWarm && !this._closed) {
+    if (!this._closed && (this._workers.size < this.minWarm || (this._jobQueue.length > 0 && this._workers.size < this.maxWorkers))) {
       this._spawnWorker();
     }
   }
@@ -2785,12 +2989,40 @@ class StandbyWorkerPool {
     if (this._closed) {
       throw new Error('StandbyWorkerPool is closed');
     }
+    if (!shard || typeof shard !== 'object') {
+      throw new TypeError('Invalid shard: must be a non-null object');
+    }
+    if (shard.shardId !== undefined && typeof shard.shardId !== 'string') {
+      throw new TypeError('Invalid shardId: must be a string');
+    }
 
     const opts = options && typeof options === 'object' ? options : {};
     const timeoutMs = opts.timeoutMs !== undefined ? opts.timeoutMs : this.maxExecutionMs;
+    if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      throw new RangeError('Invalid timeoutMs: must be a positive finite number');
+    }
+    if (opts.memoryLimitMb !== undefined) {
+      if (typeof opts.memoryLimitMb !== 'number' || !Number.isFinite(opts.memoryLimitMb) || opts.memoryLimitMb <= 0) {
+        throw new RangeError('Invalid memoryLimitMb: must be a positive finite number');
+      }
+      if (opts.memoryLimitMb > this.memoryLimitMb) {
+        throw new RangeError(`Requested memoryLimitMb (${opts.memoryLimitMb}) exceeds pool limit (${this.memoryLimitMb})`);
+      }
+    }
+
+    const validation = validateTaskCode(shard.taskCode, { maxCodeLength: this.maxCodeLength });
+    if (!validation.valid) {
+      throw new Error(`Sandbox code validation failed: ${validation.error}`);
+    }
+
+    if (this._jobQueue.length >= this.maxQueueSize) {
+      throw new RangeError(`StandbyWorkerPool queue capacity (${this.maxQueueSize}) exceeded`);
+    }
+
     const encodedInput = encodeInputForRealm(shard.inputData);
     const [seed0, seed1, seed2, seed3] = computeDeterministicSeeds(shard.shardId, encodedInput);
     const jobId = crypto.randomUUID();
+    const strictPrivacy = this.privacyMode === 'strict';
 
     const job = {
       type: 'EXECUTE',
@@ -2798,7 +3030,8 @@ class StandbyWorkerPool {
       shardId: shard.shardId,
       taskCode: shard.taskCode,
       encodedInput,
-      deterministic: this.deterministic,
+      deterministic: this.deterministic || strictPrivacy,
+      strictPrivacy,
       virtualTimestamp: this.virtualTimestamp,
       seed0,
       seed1,
@@ -2954,10 +3187,33 @@ class StandbySandbox {
     }
 
     this.deterministic = cfg.deterministic !== undefined ? Boolean(cfg.deterministic) : true;
+    this.privacyMode = cfg.privacyMode !== undefined ? cfg.privacyMode : 'balanced';
+    if (!PRIVACY_MODES.has(this.privacyMode)) {
+      throw new RangeError("Invalid privacyMode: must be 'strict', 'balanced', or 'local'");
+    }
+    this.isolatePerRequester = cfg.isolatePerRequester !== undefined
+      ? Boolean(cfg.isolatePerRequester)
+      : (this.privacyMode === 'strict');
+    this.maxConcurrentWorkers = cfg.maxConcurrentWorkers !== undefined
+      ? cfg.maxConcurrentWorkers
+      : Math.max(4, (os.cpus()?.length || 4) * 2);
+    if (!Number.isSafeInteger(this.maxConcurrentWorkers) || this.maxConcurrentWorkers < 1) {
+      throw new RangeError('Invalid maxConcurrentWorkers: must be a positive safe integer');
+    }
+    this.maxTotalMemoryMb = cfg.maxTotalMemoryMb !== undefined
+      ? cfg.maxTotalMemoryMb
+      : Math.max(256, this.maxMemoryMb * 8);
+    if (typeof this.maxTotalMemoryMb !== 'number' || !Number.isFinite(this.maxTotalMemoryMb) || this.maxTotalMemoryMb <= 0) {
+      throw new RangeError('Invalid maxTotalMemoryMb: must be a positive finite number');
+    }
+
     this._os = cfg.os && typeof cfg.os === 'object' ? cfg.os : os;
     this._prevCpuSnap = null;
     this._lastCpuDeltaLoad = 0;
     this._activeWorkers = new Set();
+    this._activeWorkerCount = 0;
+    this._activeWorkerMemoryMb = 0;
+    this._workerSlotWaiters = [];
 
     this.workerPool = cfg.enableWorkerPool === true
       ? new StandbyWorkerPool({
@@ -2966,8 +3222,10 @@ class StandbySandbox {
           idleTimeoutMs: cfg.idleTimeoutMs,
           memoryLimitMb: this.maxMemoryMb,
           maxExecutionMs: this.maxExecutionMs,
+          maxCodeLength: this.maxCodeLength,
           deterministic: this.deterministic,
-          virtualTimestamp: this.virtualTimestamp
+          virtualTimestamp: this.virtualTimestamp,
+          privacyMode: this.privacyMode
         })
       : null;
 
@@ -3104,8 +3362,9 @@ class StandbySandbox {
       throw new Error(`Sandbox code validation failed: ${validation.error}`);
     }
 
-    const encodedInput = encodeInputForRealm(shard.inputData);
+    let encodedInput = encodeInputForRealm(shard.inputData);
     const [seed0, seed1, seed2, seed3] = computeDeterministicSeeds(shard.shardId, encodedInput);
+    const strictPrivacy = this.privacyMode === 'strict';
 
     const context = vm.createContext(Object.create(null), {
       name: 'openside-zero-trust-shard',
@@ -3114,12 +3373,14 @@ class StandbySandbox {
     });
 
     context.__os_encoded_input = encodedInput;
-    context.__os_deterministic = this.deterministic;
+    context.__os_deterministic = this.deterministic || strictPrivacy;
+    context.__os_strict_privacy = strictPrivacy;
     context.__os_virtual_now = this.virtualTimestamp;
     context.__os_seed0 = seed0;
     context.__os_seed1 = seed1;
     context.__os_seed2 = seed2;
     context.__os_seed3 = seed3;
+    encodedInput = null;
 
     VM_BOOTSTRAP_SCRIPT.runInContext(context, { displayErrors: false });
 
@@ -3141,7 +3402,9 @@ class StandbySandbox {
     }
 
     const elapsedMs = Number(process.hrtime.bigint() - startNs) / 1e6;
-    const executionTimeMs = Number(elapsedMs.toFixed(4)) || 0.0001;
+    const executionTimeMs = strictPrivacy
+      ? Math.max(10, Math.ceil(elapsedMs / 10) * 10)
+      : (Number(elapsedMs.toFixed(4)) || 0.0001);
     const output = reconstructInHostRealm(rawOutput);
 
     return {
@@ -3149,6 +3412,66 @@ class StandbySandbox {
       output,
       executionTimeMs
     };
+  }
+
+  _canFitWorkerSlot(memoryLimitMb) {
+    if (this._activeWorkerCount >= this.maxConcurrentWorkers) return false;
+    if (this._activeWorkerMemoryMb + memoryLimitMb > this.maxTotalMemoryMb) return false;
+    return true;
+  }
+
+  _acquireWorkerSlot(memoryLimitMb, timeoutMs) {
+    if (memoryLimitMb > this.maxTotalMemoryMb) {
+      return Promise.reject(
+        new RangeError(`Requested memoryLimitMb (${memoryLimitMb}) exceeds sandbox maxTotalMemoryMb (${this.maxTotalMemoryMb})`)
+      );
+    }
+    if (this._canFitWorkerSlot(memoryLimitMb)) {
+      this._activeWorkerCount += 1;
+      this._activeWorkerMemoryMb += memoryLimitMb;
+      return Promise.resolve();
+    }
+    return new Promise((resolve, reject) => {
+      const waiter = {
+        memoryLimitMb,
+        settled: false,
+        timer: null,
+        resolve: () => {
+          if (waiter.settled) return;
+          waiter.settled = true;
+          if (waiter.timer) clearTimeout(waiter.timer);
+          this._activeWorkerCount += 1;
+          this._activeWorkerMemoryMb += memoryLimitMb;
+          resolve();
+        },
+        reject: (err) => {
+          if (waiter.settled) return;
+          waiter.settled = true;
+          if (waiter.timer) clearTimeout(waiter.timer);
+          reject(err);
+        }
+      };
+      waiter.timer = setTimeout(() => {
+        const idx = this._workerSlotWaiters.indexOf(waiter);
+        if (idx !== -1) this._workerSlotWaiters.splice(idx, 1);
+        waiter.reject(new Error(`Sandbox worker concurrency/memory queue timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      if (typeof waiter.timer.unref === 'function') waiter.timer.unref();
+      this._workerSlotWaiters.push(waiter);
+    });
+  }
+
+  _releaseWorkerSlot(memoryLimitMb) {
+    this._activeWorkerCount = Math.max(0, this._activeWorkerCount - 1);
+    this._activeWorkerMemoryMb = Math.max(0, this._activeWorkerMemoryMb - memoryLimitMb);
+    for (let i = 0; i < this._workerSlotWaiters.length; i++) {
+      const w = this._workerSlotWaiters[i];
+      if (this._canFitWorkerSlot(w.memoryLimitMb)) {
+        this._workerSlotWaiters.splice(i, 1);
+        w.resolve();
+        i -= 1;
+      }
+    }
   }
 
   async executeIsolatedShardAsync(shard, options = {}) {
@@ -3175,144 +3498,173 @@ class StandbySandbox {
       throw new Error(`Sandbox code validation failed: ${validation.error}`);
     }
 
-    if (this.workerPool && (opts.memoryLimitMb === undefined || opts.memoryLimitMb === this.maxMemoryMb) && opts.useWorkerPool !== false) {
+    const useIsolatedWorker = Boolean(
+      opts.isolatePerRequester === true ||
+      this.privacyMode === 'strict' ||
+      (this.isolatePerRequester && shard.requesterId)
+    );
+
+    if (
+      this.workerPool &&
+      !useIsolatedWorker &&
+      (opts.memoryLimitMb === undefined || opts.memoryLimitMb === this.maxMemoryMb) &&
+      opts.useWorkerPool !== false
+    ) {
       return this.workerPool.execute(shard, { ...opts, timeoutMs });
     }
 
-    const encodedInput = encodeInputForRealm(shard.inputData);
-    const [seed0, seed1, seed2, seed3] = computeDeterministicSeeds(shard.shardId, encodedInput);
+    await this._acquireWorkerSlot(memoryLimitMb, timeoutMs);
 
-    return new Promise((resolve, reject) => {
-      const worker = new Worker(WORKER_BOOTSTRAP_SCRIPT, {
-        eval: true,
-        workerData: {
-          shardId: shard.shardId,
-          taskCode: shard.taskCode,
-          encodedInput,
-          deterministic: this.deterministic,
-          virtualTimestamp: this.virtualTimestamp,
-          seed0,
-          seed1,
-          seed2,
-          seed3,
-          timeoutMs,
-          bootstrapCode: VM_BOOTSTRAP_CODE
-        },
-        resourceLimits: {
-          maxOldGenerationSizeMb: memoryLimitMb,
-          maxYoungGenerationSizeMb: Math.max(8, Math.floor(memoryLimitMb / 4))
-        }
-      });
-
-      let settled = false;
-      let pendingMessage = null;
-      let execTimer = null;
-      let exitFallbackTimer = null;
-
-      const clearAllTimers = () => {
-        if (spawnTimer) {
-          clearTimeout(spawnTimer);
-          spawnTimer = null;
-        }
-        if (execTimer) {
-          clearTimeout(execTimer);
-          execTimer = null;
-        }
-        if (exitFallbackTimer) {
-          clearTimeout(exitFallbackTimer);
-          exitFallbackTimer = null;
-        }
+    let encodedInput;
+    let workerDataPayload;
+    try {
+      encodedInput = encodeInputForRealm(shard.inputData);
+      const [seed0, seed1, seed2, seed3] = computeDeterministicSeeds(shard.shardId, encodedInput);
+      const strictPrivacy = this.privacyMode === 'strict';
+      workerDataPayload = {
+        shardId: shard.shardId,
+        taskCode: shard.taskCode,
+        encodedInput,
+        deterministic: this.deterministic || strictPrivacy,
+        strictPrivacy,
+        virtualTimestamp: this.virtualTimestamp,
+        seed0,
+        seed1,
+        seed2,
+        seed3,
+        timeoutMs,
+        bootstrapCode: VM_BOOTSTRAP_CODE
       };
+      encodedInput = null;
 
-      const settleWithPayload = (msg) => {
-        if (!msg || typeof msg !== 'object') {
-          reject(new Error('Worker exited without returning a valid result payload'));
-          return;
-        }
-        if (msg.ok) {
-          resolve({
-            shardId: msg.shardId,
-            output: msg.output,
-            executionTimeMs: msg.executionTimeMs
-          });
-        } else {
-          reject(buildErrorByName(msg.errorName || 'Error', msg.error || 'Worker execution failed', msg.errorCode));
-        }
-      };
+      return await new Promise((resolve, reject) => {
+        const worker = new Worker(WORKER_BOOTSTRAP_SCRIPT, {
+          eval: true,
+          workerData: workerDataPayload,
+          resourceLimits: {
+            maxOldGenerationSizeMb: memoryLimitMb,
+            maxYoungGenerationSizeMb: Math.max(8, Math.floor(memoryLimitMb / 4))
+          }
+        });
+        workerDataPayload.encodedInput = null;
+        workerDataPayload.taskCode = null;
 
-      const failAndTerminate = (err) => {
-        if (settled) return;
-        settled = true;
-        clearAllTimers();
-        this._activeWorkers.delete(worker);
-        worker.terminate().catch(() => {}).finally(() => reject(err));
-      };
+        let settled = false;
+        let pendingMessage = null;
+        let execTimer = null;
+        let exitFallbackTimer = null;
 
-      // Guard against worker creation hang before V8 isolate comes online
-      let spawnTimer = setTimeout(() => {
-        failAndTerminate(new Error(`Sandbox worker startup timed out before execution (${timeoutMs}ms budget)`));
-      }, Math.max(15000, timeoutMs * 4));
-      if (typeof spawnTimer.unref === 'function') spawnTimer.unref();
+        const clearAllTimers = () => {
+          if (spawnTimer) {
+            clearTimeout(spawnTimer);
+            spawnTimer = null;
+          }
+          if (execTimer) {
+            clearTimeout(execTimer);
+            execTimer = null;
+          }
+          if (exitFallbackTimer) {
+            clearTimeout(exitFallbackTimer);
+            exitFallbackTimer = null;
+          }
+        };
 
-      this._activeWorkers.add(worker);
+        const settleWithPayload = (msg) => {
+          if (!msg || typeof msg !== 'object') {
+            reject(new Error('Worker exited without returning a valid result payload'));
+            return;
+          }
+          if (msg.ok) {
+            resolve({
+              shardId: msg.shardId,
+              output: msg.output,
+              executionTimeMs: msg.executionTimeMs
+            });
+          } else {
+            reject(buildErrorByName(msg.errorName || 'Error', msg.error || 'Worker execution failed', msg.errorCode));
+          }
+        };
 
-      worker.on('online', () => {
-        if (spawnTimer) {
-          clearTimeout(spawnTimer);
-          spawnTimer = null;
-        }
-        if (settled) return;
-        execTimer = setTimeout(() => {
-          failAndTerminate(new Error(`Sandbox worker execution timed out after ${timeoutMs}ms`));
-        }, timeoutMs + 25);
-        if (typeof execTimer.unref === 'function') execTimer.unref();
-      });
-
-      worker.on('message', (msg) => {
-        if (settled) return;
-        pendingMessage = msg;
-        clearAllTimers();
-        // Allow worker to exit naturally with code 0; fallback termination if exit stalls
-        exitFallbackTimer = setTimeout(() => {
+        const failAndTerminate = (err) => {
           if (settled) return;
           settled = true;
           clearAllTimers();
           this._activeWorkers.delete(worker);
-          worker.terminate().catch(() => {}).finally(() => settleWithPayload(pendingMessage));
-        }, 500);
-        if (typeof exitFallbackTimer.unref === 'function') exitFallbackTimer.unref();
-      });
+          worker.terminate().catch(() => {}).finally(() => reject(err));
+        };
 
-      worker.on('messageerror', (err) => {
-        failAndTerminate(new Error(`Sandbox worker message serialization failed: ${err.message}`));
-      });
+        // Guard against worker creation hang before V8 isolate comes online
+        let spawnTimer = setTimeout(() => {
+          failAndTerminate(new Error(`Sandbox worker startup timed out before execution (${timeoutMs}ms budget)`));
+        }, Math.max(15000, timeoutMs * 4));
+        if (typeof spawnTimer.unref === 'function') spawnTimer.unref();
 
-      worker.on('error', (err) => {
-        const wrapped =
-          err instanceof Error
-            ? err
-            : new Error(`Sandbox worker failed: ${String(err)}`);
-        if (err && err.code && !wrapped.code) {
-          wrapped.code = err.code;
-        }
-        failAndTerminate(wrapped);
-      });
+        this._activeWorkers.add(worker);
 
-      worker.on('exit', (exitCode) => {
-        this._activeWorkers.delete(worker);
-        if (settled) return;
-        settled = true;
-        clearAllTimers();
-        if (pendingMessage !== null) {
-          settleWithPayload(pendingMessage);
-          return;
-        }
-        reject(new Error(`Sandbox worker terminated unexpectedly with exit code ${exitCode}`));
+        worker.on('online', () => {
+          if (spawnTimer) {
+            clearTimeout(spawnTimer);
+            spawnTimer = null;
+          }
+          if (settled) return;
+          execTimer = setTimeout(() => {
+            failAndTerminate(new Error(`Sandbox worker execution timed out after ${timeoutMs}ms`));
+          }, timeoutMs + 25);
+          if (typeof execTimer.unref === 'function') execTimer.unref();
+        });
+
+        worker.on('message', (msg) => {
+          if (settled) return;
+          pendingMessage = msg;
+          clearAllTimers();
+          // Allow worker to exit naturally with code 0; fallback termination if exit stalls
+          exitFallbackTimer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            clearAllTimers();
+            this._activeWorkers.delete(worker);
+            worker.terminate().catch(() => {}).finally(() => settleWithPayload(pendingMessage));
+          }, 500);
+          if (typeof exitFallbackTimer.unref === 'function') exitFallbackTimer.unref();
+        });
+
+        worker.on('messageerror', (err) => {
+          failAndTerminate(new Error(`Sandbox worker message serialization failed: ${err.message}`));
+        });
+
+        worker.on('error', (err) => {
+          const wrapped =
+            err instanceof Error
+              ? err
+              : new Error(`Sandbox worker failed: ${String(err)}`);
+          if (err && err.code && !wrapped.code) {
+            wrapped.code = err.code;
+          }
+          failAndTerminate(wrapped);
+        });
+
+        worker.on('exit', (exitCode) => {
+          this._activeWorkers.delete(worker);
+          if (settled) return;
+          settled = true;
+          clearAllTimers();
+          if (pendingMessage !== null) {
+            settleWithPayload(pendingMessage);
+            return;
+          }
+          reject(new Error(`Sandbox worker terminated unexpectedly with exit code ${exitCode}`));
+        });
       });
-    });
+    } finally {
+      this._releaseWorkerSlot(memoryLimitMb);
+    }
   }
 
   async terminateAllWorkers() {
+    while (this._workerSlotWaiters.length > 0) {
+      const waiter = this._workerSlotWaiters.shift();
+      waiter.reject(new Error('StandbySandbox workers terminated'));
+    }
     const terminations = [];
     if (this.workerPool && typeof this.workerPool.terminateAllWorkers === 'function') {
       terminations.push(this.workerPool.terminateAllWorkers());
