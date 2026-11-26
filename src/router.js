@@ -3,7 +3,7 @@ const EventEmitter = require('node:events');
 const { CheckpointManager } = require('./checkpoint');
 const { canonicalize } = require('./sandbox');
 
-function canonicalJson(obj) {
+function canonicalJson(obj, seen = new WeakSet()) {
   if (obj === undefined) return undefined;
   if (obj === null || typeof obj !== 'object') {
     if (typeof obj === 'bigint') return `${obj.toString()}n`;
@@ -12,14 +12,60 @@ function canonicalJson(obj) {
     }
     return JSON.stringify(obj);
   }
-  if (Array.isArray(obj)) {
-    return '[' + obj.map(item => {
-      const res = canonicalJson(item);
-      return res === undefined ? 'null' : res;
-    }).join(',') + ']';
+  if (seen.has(obj)) {
+    throw new TypeError('Cannot serialize circular structures in canonical JSON');
   }
-  const keys = Object.keys(obj).filter(k => obj[k] !== undefined).sort();
-  return '{' + keys.map(k => JSON.stringify(k) + ':' + canonicalJson(obj[k])).join(',') + '}';
+  seen.add(obj);
+  try {
+    if (obj instanceof Date) {
+      const val = Number.isNaN(obj.getTime()) ? 'NaN' : obj.toISOString();
+      return `{"__os_type":"Date","value":${JSON.stringify(val)}}`;
+    }
+    if (obj instanceof RegExp) {
+      return `{"__os_type":"RegExp","flags":${JSON.stringify(obj.flags)},"source":${JSON.stringify(obj.source)}}`;
+    }
+    if (obj instanceof Map) {
+      const entries = [];
+      for (const [k, v] of obj.entries()) {
+        const ck = canonicalJson(k, seen);
+        const cv = canonicalJson(v, seen);
+        entries.push([ck === undefined ? 'null' : ck, cv === undefined ? 'null' : cv]);
+      }
+      entries.sort((a, b) => (a[0] < b[0] ? -1 : (a[0] > b[0] ? 1 : 0)));
+      return `{"__os_type":"Map","entries":[${entries.map(([k, v]) => `[${k},${v}]`).join(',')}]}`;
+    }
+    if (obj instanceof Set) {
+      const items = [];
+      for (const item of obj.values()) {
+        const ci = canonicalJson(item, seen);
+        items.push(ci === undefined ? 'null' : ci);
+      }
+      items.sort();
+      return `{"__os_type":"Set","values":[${items.join(',')}]}`;
+    }
+    if (obj instanceof ArrayBuffer) {
+      const bytes = Array.from(new Uint8Array(obj));
+      return `{"__os_type":"ArrayBuffer","data":[${bytes.join(',')}]}`;
+    }
+    if (ArrayBuffer.isView(obj)) {
+      const tag = Object.prototype.toString.call(obj);
+      const view = obj instanceof DataView
+        ? new Uint8Array(obj.buffer, obj.byteOffset, obj.byteLength)
+        : obj;
+      const items = Array.from(view, (x) => (typeof x === 'bigint' ? JSON.stringify(`${x.toString()}n`) : String(x)));
+      return `{"__os_type":${JSON.stringify(tag)},"data":[${items.join(',')}]}`;
+    }
+    if (Array.isArray(obj)) {
+      return '[' + obj.map((item) => {
+        const res = canonicalJson(item, seen);
+        return res === undefined ? 'null' : res;
+      }).join(',') + ']';
+    }
+    const keys = Object.keys(obj).filter((k) => obj[k] !== undefined).sort();
+    return '{' + keys.map((k) => JSON.stringify(k) + ':' + canonicalJson(obj[k], seen)).join(',') + '}';
+  } finally {
+    seen.delete(obj);
+  }
 }
 
 const DEFAULT_MAX_CPU_THRESHOLD = 0.25;
@@ -173,6 +219,29 @@ class GridRouter extends EventEmitter {
       throw new RangeError('Invalid deadPeerTimeoutMs: must be a positive finite number');
     }
 
+    this.deadPeerEvictionMs = opts.deadPeerEvictionMs !== undefined
+      ? opts.deadPeerEvictionMs
+      : this.deadPeerTimeoutMs * 4;
+    if (typeof this.deadPeerEvictionMs !== 'number' || !Number.isFinite(this.deadPeerEvictionMs) || this.deadPeerEvictionMs <= 0) {
+      throw new RangeError('Invalid deadPeerEvictionMs: must be a positive finite number');
+    }
+
+    this.requireRegisteredPeers = Boolean(opts.requireRegisteredPeers);
+    this.defaultMaxConcurrentShards = opts.defaultMaxConcurrentShards !== undefined
+      ? opts.defaultMaxConcurrentShards
+      : 16;
+    if (!Number.isSafeInteger(this.defaultMaxConcurrentShards) || this.defaultMaxConcurrentShards < 1) {
+      throw new RangeError('Invalid defaultMaxConcurrentShards: must be a positive safe integer');
+    }
+
+    this.maxUploadBytesPerSec = opts.maxUploadBytesPerSec !== undefined ? opts.maxUploadBytesPerSec : Infinity;
+    this.maxDownloadBytesPerSec = opts.maxDownloadBytesPerSec !== undefined ? opts.maxDownloadBytesPerSec : Infinity;
+    for (const [k, v] of [['maxUploadBytesPerSec', this.maxUploadBytesPerSec], ['maxDownloadBytesPerSec', this.maxDownloadBytesPerSec]]) {
+      if (typeof v !== 'number' || Number.isNaN(v) || v <= 0) {
+        throw new RangeError(`Invalid ${k}: must be a positive number or Infinity`);
+      }
+    }
+
     this._onHeartbeatPing = typeof opts.onHeartbeatPing === 'function' ? opts.onHeartbeatPing : null;
     this._heartbeatTimer = null;
 
@@ -191,6 +260,25 @@ class GridRouter extends EventEmitter {
     this._cachedTelemetry = null;
     this._cachedAt = null;
     this._prevCpuSnapshot = this._captureCpuSnapshotSafe();
+
+    const nowTs = this._now();
+    this._bandwidthBuckets = {
+      upload: {
+        rate: this.maxUploadBytesPerSec,
+        capacity: Number.isFinite(this.maxUploadBytesPerSec) ? this.maxUploadBytesPerSec : Infinity,
+        tokens: Number.isFinite(this.maxUploadBytesPerSec) ? this.maxUploadBytesPerSec : Infinity,
+        lastRefillAt: nowTs
+      },
+      download: {
+        rate: this.maxDownloadBytesPerSec,
+        capacity: Number.isFinite(this.maxDownloadBytesPerSec) ? this.maxDownloadBytesPerSec : Infinity,
+        tokens: Number.isFinite(this.maxDownloadBytesPerSec) ? this.maxDownloadBytesPerSec : Infinity,
+        lastRefillAt: nowTs
+      }
+    };
+    this._chokeRound = 0;
+    this._optimisticPeerId = null;
+    this._endgameReplicas = new Map();
 
     if (opts.autoStartHeartbeat) {
       this.startHeartbeatMonitor();
@@ -579,6 +667,33 @@ class GridRouter extends EventEmitter {
     };
   }
 
+  /**
+   * Privacy-preserving quantized telemetry for external peers.
+   * Never exposes exact cpuCount, totalMemBytes, freeMemBytes, or raw load values.
+   * @param {{ forceRefresh?: boolean }} [options]
+   * @returns {{ standbyReady: boolean, tier: string, loadBucket: string, memBucket: string, loadShedState: string }}
+   */
+  getPublicTelemetry(options = {}) {
+    const t = this.getHardwareTelemetry(options);
+    const loadBucket = !t.telemetryValid
+      ? 'UNKNOWN'
+      : (t.cpuLoad <= 0.15 ? 'LOW' : (t.cpuLoad <= this.maxCpuThreshold ? 'MEDIUM' : 'HIGH'));
+    const memBucket = !t.telemetryValid
+      ? 'UNKNOWN'
+      : (t.freeMemRatio >= 0.25 ? 'HIGH' : (t.freeMemRatio >= this.minFreeMemRatio ? 'MEDIUM' : 'LOW'));
+    const tier = !t.standbyReady
+      ? 'TIER_3'
+      : (loadBucket === 'LOW' && memBucket === 'HIGH' ? 'TIER_1' : 'TIER_2');
+
+    return {
+      standbyReady: Boolean(t.standbyReady),
+      tier,
+      loadBucket,
+      memBucket,
+      loadShedState: t.loadShedState
+    };
+  }
+
   _derivePeerReadiness(telemetry, existingPeer = null) {
     if (!telemetry || typeof telemetry !== 'object') {
       return { standbyReady: false, cpuLoad: undefined, freeMemRatio: undefined };
@@ -637,9 +752,13 @@ class GridRouter extends EventEmitter {
 
     const maxConcurrentShards = (telemetry && Number.isSafeInteger(telemetry.maxConcurrentShards) && telemetry.maxConcurrentShards > 0)
       ? telemetry.maxConcurrentShards
-      : Infinity;
+      : this.defaultMaxConcurrentShards;
 
     const existingPeer = this.peerTable.get(peerNodeId);
+    if (existingPeer && existingPeer.publicKey !== publicKey && !(telemetry && telemetry.allowKeyRotation === true)) {
+      throw new Error(`Public key mismatch for peer ${peerNodeId}: key pinning violation`);
+    }
+
     const activeShards = existingPeer && typeof existingPeer.activeShards === 'number' && Number.isFinite(existingPeer.activeShards)
       ? Math.max(0, existingPeer.activeShards)
       : 0;
@@ -657,7 +776,14 @@ class GridRouter extends EventEmitter {
         : undefined,
       activeShards,
       maxConcurrentShards,
-      lastSeen: this._now()
+      lastSeen: this._now(),
+      disconnected: false,
+      disconnectedAt: null,
+      bytesUploaded: existingPeer ? (existingPeer.bytesUploaded || 0) : 0,
+      bytesDownloaded: existingPeer ? (existingPeer.bytesDownloaded || 0) : 0,
+      verifiedShards: existingPeer ? (existingPeer.verifiedShards || 0) : 0,
+      failedShards: existingPeer ? (existingPeer.failedShards || 0) : 0,
+      unchoked: existingPeer && existingPeer.unchoked !== undefined ? existingPeer.unchoked : true
     };
 
     if (existingPeer && existingPeer.reputationScore !== undefined && (telemetry === null || telemetry.reputationScore === undefined)) {
@@ -691,6 +817,8 @@ class GridRouter extends EventEmitter {
     peer.standbyReady = readiness.standbyReady;
     peer.cpuLoad = readiness.cpuLoad;
     peer.freeMemRatio = readiness.freeMemRatio;
+    peer.disconnected = false;
+    peer.disconnectedAt = null;
 
     if (telemetry.latencyMs !== undefined) {
       peer.latencyMs = (typeof telemetry.latencyMs === 'number' && Number.isFinite(telemetry.latencyMs))
@@ -705,12 +833,6 @@ class GridRouter extends EventEmitter {
     }
     if (telemetry.maxConcurrentShards !== undefined && Number.isSafeInteger(telemetry.maxConcurrentShards) && telemetry.maxConcurrentShards > 0) {
       peer.maxConcurrentShards = telemetry.maxConcurrentShards;
-    }
-    if (telemetry.tier !== undefined) {
-      peer.tier = telemetry.tier;
-    }
-    if (telemetry.reputationScore !== undefined) {
-      this.updatePeerReputation(peerNodeId, telemetry.reputationScore);
     }
     peer.lastSeen = this._now();
 
@@ -816,6 +938,8 @@ class GridRouter extends EventEmitter {
     const peer = this.peerTable.get(peerNodeId);
     if (!peer) return false;
     peer.lastSeen = this._now();
+    peer.disconnected = false;
+    peer.disconnectedAt = null;
     if (telemetry && typeof telemetry === 'object') {
       this.updatePeerTelemetry(peerNodeId, telemetry);
     }
@@ -826,18 +950,30 @@ class GridRouter extends EventEmitter {
   /**
    * Inspects all registered peers, sends heartbeat pings for live peers,
    * detects dead peers (exceeding deadPeerTimeoutMs), marks them disconnected,
-   * and instantly re-queues and re-dispatches their in-flight shards to another node.
-   * @returns {{ deadPeers: Array<string>, pingedPeers: Array<string>, redispatched: Array<object> }}
+   * evicts stale dead peers past deadPeerEvictionMs, and re-dispatches in-flight shards.
+   * @returns {{ deadPeers: Array<string>, pingedPeers: Array<string>, redispatched: Array<object>, evictedPeers: Array<string> }}
    */
   checkHeartbeats() {
     const now = this._now();
     const deadPeers = [];
     const pingedPeers = [];
     const redispatched = [];
+    const evictedPeers = [];
 
     for (const [peerId, peer] of Array.from(this.peerTable.entries())) {
+      if (peer.disconnected) {
+        const downElapsed = now - (peer.disconnectedAt !== null && peer.disconnectedAt !== undefined ? peer.disconnectedAt : (peer.lastSeen || 0));
+        if (downElapsed > this.deadPeerEvictionMs) {
+          this.peerTable.delete(peerId);
+          evictedPeers.push(peerId);
+        }
+        continue;
+      }
+
       const elapsed = now - (peer.lastSeen || 0);
       if (elapsed > this.deadPeerTimeoutMs) {
+        peer.disconnected = true;
+        peer.disconnectedAt = now;
         deadPeers.push(peerId);
       } else {
         pingedPeers.push(peerId);
@@ -860,7 +996,7 @@ class GridRouter extends EventEmitter {
       }
     }
 
-    return { deadPeers, pingedPeers, redispatched };
+    return { deadPeers, pingedPeers, redispatched, evictedPeers };
   }
 
   /**
@@ -923,11 +1059,11 @@ class GridRouter extends EventEmitter {
     const snapshot = Array.from(this.peerTable.values());
 
     const activeNodes = snapshot.filter((p) => {
-      if (!p || p.standbyReady !== true) return false;
+      if (!p || p.standbyReady !== true || p.disconnected === true || p.unchoked === false) return false;
       if (p.cpuLoad !== undefined && (!Number.isFinite(p.cpuLoad) || p.cpuLoad < 0 || p.cpuLoad > this.maxCpuThreshold)) return false;
       if (p.freeMemRatio !== undefined && (!Number.isFinite(p.freeMemRatio) || p.freeMemRatio < this.minFreeMemRatio || p.freeMemRatio > 1)) return false;
       if (this.minFreeMemBytes > 0 && p.freeMemBytes !== undefined && (!Number.isFinite(p.freeMemBytes) || p.freeMemBytes < this.minFreeMemBytes)) return false;
-      if ((p.activeShards || 0) >= (p.maxConcurrentShards || Infinity)) return false;
+      if ((p.activeShards || 0) >= (p.maxConcurrentShards || this.defaultMaxConcurrentShards)) return false;
       return true;
     });
 
@@ -945,6 +1081,14 @@ class GridRouter extends EventEmitter {
       return h;
     };
 
+    const titForTatScore = (p) => {
+      const up = p.bytesUploaded || 0;
+      const down = p.bytesDownloaded || 0;
+      const verified = p.verifiedShards || 0;
+      const failed = p.failedShards || 0;
+      return down + verified * 1024 - failed * 4096 + Math.min(up, down);
+    };
+
     activeNodes.sort((a, b) => {
       // Prioritize higher reputation score if available
       const repA = a.reputationScore !== undefined ? a.reputationScore : 0.8;
@@ -959,6 +1103,10 @@ class GridRouter extends EventEmitter {
       if (a.capacityScore !== b.capacityScore) {
         return b.capacityScore - a.capacityScore;
       }
+      const tftDiff = titForTatScore(b) - titForTatScore(a);
+      if (tftDiff !== 0) {
+        return tftDiff > 0 ? 1 : -1;
+      }
       const ha = getTieHash(a.nodeId);
       const hb = getTieHash(b.nodeId);
       if (ha < hb) return -1;
@@ -967,6 +1115,248 @@ class GridRouter extends EventEmitter {
     });
 
     return activeNodes.slice(0, Math.floor(count));
+  }
+
+  _refillBucket(direction) {
+    const bucket = this._bandwidthBuckets[direction];
+    if (!bucket) {
+      throw new TypeError(`Invalid bandwidth direction: ${direction}`);
+    }
+    if (!Number.isFinite(bucket.rate)) {
+      return bucket;
+    }
+    const now = this._now();
+    const elapsedSec = Math.max(0, (now - bucket.lastRefillAt) / 1000);
+    if (elapsedSec > 0) {
+      bucket.tokens = Math.min(bucket.capacity, bucket.tokens + elapsedSec * bucket.rate);
+      bucket.lastRefillAt = now;
+    }
+    return bucket;
+  }
+
+  /**
+   * Token-bucket bandwidth admission check & consumption for BitTorrent-style upload/download caps.
+   * @param {'upload'|'download'} direction
+   * @param {number} bytes
+   * @returns {{ allowed: boolean, waitMs: number, remainingBytes: number }}
+   */
+  consumeBandwidth(direction, bytes) {
+    if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) {
+      throw new RangeError('Invalid bytes: must be a non-negative finite number');
+    }
+    const bucket = this._refillBucket(direction);
+    if (!Number.isFinite(bucket.rate)) {
+      return { allowed: true, waitMs: 0, remainingBytes: Infinity };
+    }
+    if (bytes > bucket.capacity) {
+      return {
+        allowed: false,
+        waitMs: Math.ceil(((bytes - bucket.tokens) / bucket.rate) * 1000),
+        remainingBytes: Math.floor(bucket.tokens)
+      };
+    }
+    if (bucket.tokens >= bytes) {
+      bucket.tokens -= bytes;
+      return { allowed: true, waitMs: 0, remainingBytes: Math.floor(bucket.tokens) };
+    }
+    const deficit = bytes - bucket.tokens;
+    return {
+      allowed: false,
+      waitMs: Math.ceil((deficit / bucket.rate) * 1000),
+      remainingBytes: Math.floor(bucket.tokens)
+    };
+  }
+
+  canConsumeBandwidth(direction, bytes) {
+    if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) {
+      throw new RangeError('Invalid bytes: must be a non-negative finite number');
+    }
+    const bucket = this._refillBucket(direction);
+    if (!Number.isFinite(bucket.rate)) return true;
+    return bucket.tokens >= bytes;
+  }
+
+  getBandwidthStats() {
+    const up = this._refillBucket('upload');
+    const down = this._refillBucket('download');
+    return {
+      upload: { rateBytesPerSec: up.rate, availableBytes: Number.isFinite(up.tokens) ? Math.floor(up.tokens) : Infinity },
+      download: { rateBytesPerSec: down.rate, availableBytes: Number.isFinite(down.tokens) ? Math.floor(down.tokens) : Infinity }
+    };
+  }
+
+  /**
+   * Records peer transfer & verification metrics for tit-for-tat choking/unchoking.
+   */
+  recordPeerTransfer(peerNodeId, stats = {}) {
+    const peer = this.peerTable.get(peerNodeId);
+    if (!peer) {
+      throw new Error(`Unknown peer: ${peerNodeId}`);
+    }
+    if (stats && typeof stats === 'object') {
+      if (typeof stats.bytesUp === 'number' && Number.isFinite(stats.bytesUp) && stats.bytesUp > 0) {
+        peer.bytesUploaded = (peer.bytesUploaded || 0) + stats.bytesUp;
+      }
+      if (typeof stats.bytesDown === 'number' && Number.isFinite(stats.bytesDown) && stats.bytesDown > 0) {
+        peer.bytesDownloaded = (peer.bytesDownloaded || 0) + stats.bytesDown;
+      }
+      if (stats.verified === true) {
+        peer.verifiedShards = (peer.verifiedShards || 0) + 1;
+      }
+      if (stats.failed === true) {
+        peer.failedShards = (peer.failedShards || 0) + 1;
+      }
+    }
+    return peer;
+  }
+
+  /**
+   * BitTorrent-style tit-for-tat choking/unchoking round with optimistic unchoke rotation.
+   * @param {number} [maxUnchoked=4]
+   * @returns {{ round: number, unchoked: string[], choked: string[], optimisticPeerId: string|null }}
+   */
+  runChokingRound(maxUnchoked = 4) {
+    if (!Number.isSafeInteger(maxUnchoked) || maxUnchoked < 1) {
+      throw new RangeError('Invalid maxUnchoked: must be a positive safe integer');
+    }
+    this._chokeRound += 1;
+
+    const candidates = Array.from(this.peerTable.values()).filter((p) => p && !p.disconnected);
+    candidates.sort((a, b) => {
+      const scoreA = (a.bytesDownloaded || 0) + (a.verifiedShards || 0) * 1024 - (a.failedShards || 0) * 4096 + (a.reputationScore || 0.8) * 100;
+      const scoreB = (b.bytesDownloaded || 0) + (b.verifiedShards || 0) * 1024 - (b.failedShards || 0) * 4096 + (b.reputationScore || 0.8) * 100;
+      if (scoreB !== scoreA) return scoreB - scoreA;
+      return (a.latencyMs || 0) - (b.latencyMs || 0);
+    });
+
+    const regularSlots = candidates.length > maxUnchoked ? Math.max(0, maxUnchoked - 1) : maxUnchoked;
+    const unchokedSet = new Set();
+    for (let i = 0; i < Math.min(regularSlots, candidates.length); i++) {
+      unchokedSet.add(candidates[i].nodeId);
+    }
+
+    const remaining = candidates.filter((p) => !unchokedSet.has(p.nodeId) && p.standbyReady);
+    if (remaining.length > 0 && unchokedSet.size < maxUnchoked) {
+      if (!this._optimisticPeerId || !remaining.some((p) => p.nodeId === this._optimisticPeerId) || this._chokeRound % 3 === 1) {
+        const idx = (this._chokeRound - 1) % remaining.length;
+        this._optimisticPeerId = remaining[idx].nodeId;
+      }
+      unchokedSet.add(this._optimisticPeerId);
+    }
+
+    const unchoked = [];
+    const choked = [];
+    for (const p of candidates) {
+      if (unchokedSet.has(p.nodeId)) {
+        p.unchoked = true;
+        unchoked.push(p.nodeId);
+      } else {
+        p.unchoked = false;
+        choked.push(p.nodeId);
+      }
+    }
+
+    const result = {
+      round: this._chokeRound,
+      unchoked,
+      choked,
+      optimisticPeerId: this._optimisticPeerId
+    };
+    this.emit('chokingRoundCompleted', result);
+    return result;
+  }
+
+  /**
+   * BitTorrent BEP 3 rarest-first shard selector.
+   * @param {Array<object>} shards
+   * @param {Map<string, number|Set<string>>|object} availabilityMap
+   * @returns {object|null}
+   */
+  selectRarestShard(shards, availabilityMap) {
+    if (!Array.isArray(shards) || shards.length === 0) {
+      return null;
+    }
+    const getCount = (shardId) => {
+      if (!availabilityMap) return 1;
+      const raw = availabilityMap instanceof Map ? availabilityMap.get(shardId) : availabilityMap[shardId];
+      if (raw instanceof Set) return raw.size;
+      if (Array.isArray(raw)) return raw.length;
+      if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+      return Infinity;
+    };
+
+    const available = [];
+    const unavailable = [];
+    for (const shard of shards) {
+      if (!shard || typeof shard !== 'object') continue;
+      const cnt = getCount(shard.shardId);
+      if (cnt > 0 && Number.isFinite(cnt)) {
+        available.push({ shard, cnt });
+      } else {
+        unavailable.push({ shard, cnt });
+      }
+    }
+
+    const pool = available.length > 0 ? available : unavailable;
+    if (pool.length === 0) return null;
+
+    pool.sort((a, b) => {
+      if (a.cnt !== b.cnt) return a.cnt - b.cnt;
+      const idxA = typeof a.shard.index === 'number' ? a.shard.index : Number.MAX_SAFE_INTEGER;
+      const idxB = typeof b.shard.index === 'number' ? b.shard.index : Number.MAX_SAFE_INTEGER;
+      if (idxA !== idxB) return idxA - idxB;
+      return String(a.shard.shardId || '').localeCompare(String(b.shard.shardId || ''));
+    });
+
+    return pool[0].shard;
+  }
+
+  /**
+   * Tracks a speculative redundant replica for endgame cancellation.
+   */
+  registerSpeculativeReplica(shardId, peerId) {
+    if (typeof shardId !== 'string' || !shardId || typeof peerId !== 'string' || !peerId) {
+      throw new TypeError('Invalid shardId or peerId');
+    }
+    let set = this._endgameReplicas.get(shardId);
+    if (!set) {
+      set = new Set();
+      this._endgameReplicas.set(shardId, set);
+    }
+    set.add(peerId);
+  }
+
+  /**
+   * Speculative endgame cancellation: cancels redundant replicas once winningPeerId completes shardId.
+   * @param {string} shardId
+   * @param {string} winningPeerId
+   * @param {function(string, string): void} [cancelCallback]
+   * @returns {{ shardId: string, winningPeerId: string, cancelledPeers: string[] }}
+   */
+  triggerEndgame(shardId, winningPeerId, cancelCallback = null) {
+    const replicas = this._endgameReplicas.get(shardId);
+    const cancelledPeers = [];
+    if (replicas) {
+      for (const peerId of replicas) {
+        if (peerId === winningPeerId) continue;
+        cancelledPeers.push(peerId);
+        const peer = this.peerTable.get(peerId);
+        if (peer && peer.activeShards > 0) {
+          peer.activeShards -= 1;
+        }
+        if (typeof cancelCallback === 'function') {
+          try {
+            cancelCallback(peerId, shardId);
+          } catch {
+            // Best-effort cancellation callback
+          }
+        }
+      }
+      this._endgameReplicas.delete(shardId);
+    }
+    const summary = { shardId, winningPeerId, cancelledPeers };
+    this.emit('endgameCancelled', summary);
+    return summary;
   }
 
   /**
@@ -1110,6 +1500,7 @@ class GridRouter extends EventEmitter {
       enqueuedAt: this._now(),
       resumeCheckpoint: resumeCheckpoint || entry.shard.resumeCheckpoint || null
     };
+    delete updatedShard.dispatchId;
 
     this.pruneExpiredQueue();
 
@@ -1185,7 +1576,7 @@ class GridRouter extends EventEmitter {
     }
 
     const attempts = (shard.attempts || 0) + 1;
-    const dispatchId = shard.dispatchId || crypto.randomBytes(16).toString('hex');
+    const dispatchId = crypto.randomBytes(16).toString('hex');
     const assignedShard = { ...shard, attempts, dispatchId };
     const assignedAt = this._now();
 
@@ -1403,24 +1794,37 @@ class GridRouter extends EventEmitter {
    * @param {Array<{ output: any, peerId?: string, workerId?: string }>} executions
    * @returns {{ consensusOutput: any, agreementRatio: number, consensusPeers: string[], dissentingPeers: string[] }}
    */
-  evaluateConsensus(executions) {
+  evaluateConsensus(executions, options = {}) {
     if (!Array.isArray(executions) || executions.length === 0) {
       throw new TypeError('Invalid executions: expected non-empty Array');
     }
+    const opts = options && typeof options === 'object' ? options : {};
+    const requireRegistered = opts.requireRegisteredPeers !== undefined
+      ? Boolean(opts.requireRegisteredPeers)
+      : this.requireRegisteredPeers;
 
-    // Deduplicate executions by peerId / workerId: a single peer cannot submit repeated votes
+    // Deduplicate executions by peerId / workerId: reject missing/'unknown' peerIds fail-closed
     const peerSeen = new Set();
     const uniqueExecutions = [];
     for (const exec of executions) {
-      const pid = exec.peerId || exec.workerId || 'unknown';
-      if (pid !== 'unknown' && peerSeen.has(pid)) {
+      if (!exec || typeof exec !== 'object') {
+        throw new TypeError('Invalid execution entry: expected object');
+      }
+      const rawPid = exec.peerId !== undefined ? exec.peerId : exec.workerId;
+      if (typeof rawPid !== 'string' || !rawPid.trim() || rawPid === 'unknown') {
+        throw new Error('Consensus failed: missing or invalid peerId in execution');
+      }
+      if (requireRegistered && !this.peerTable.has(rawPid)) {
+        throw new Error(`Consensus failed: unregistered peer "${rawPid}"`);
+      }
+      if (peerSeen.has(rawPid)) {
         continue; // ignore duplicate submissions from the same peer
       }
-      if (pid !== 'unknown') peerSeen.add(pid);
+      peerSeen.add(rawPid);
       uniqueExecutions.push(exec);
     }
 
-    const effectiveExecutions = uniqueExecutions.length > 0 ? uniqueExecutions : executions;
+    const effectiveExecutions = uniqueExecutions;
 
     // Map each output to deterministic canonical serialization hash using key-sorted canonical JSON
     const hashes = effectiveExecutions.map((exec, idx) => {
@@ -1439,10 +1843,11 @@ class GridRouter extends EventEmitter {
         canonicalStr = '__undefined__';
       }
       const hash = crypto.createHash('sha256').update(String(canonicalStr)).digest('hex');
+      const pid = exec.peerId !== undefined ? exec.peerId : exec.workerId;
       return {
         hash,
         exec,
-        peerId: exec.peerId || exec.workerId || 'unknown'
+        peerId: pid
       };
     });
 
@@ -1468,17 +1873,26 @@ class GridRouter extends EventEmitter {
 
     const consensusPeers = [];
     const dissentingPeers = [];
-    let consensusOutput = undefined;
+    let winningRawOutput;
+    let hasWinningOutput = false;
 
     for (const h of hashes) {
       if (h.hash === winningHash) {
         consensusPeers.push(h.peerId);
-        if (consensusOutput === undefined) {
-          consensusOutput = h.exec.output;
+        if (!hasWinningOutput) {
+          hasWinningOutput = true;
+          winningRawOutput = h.exec.output;
         }
       } else {
         dissentingPeers.push(h.peerId);
       }
+    }
+
+    let consensusOutput = winningRawOutput;
+    try {
+      consensusOutput = canonicalize(winningRawOutput);
+    } catch {
+      consensusOutput = winningRawOutput;
     }
 
     // Update reputation of participating peers
