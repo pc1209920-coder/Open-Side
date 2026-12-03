@@ -11,7 +11,9 @@ const {
   PRIVACY_PRESETS,
   DEFAULT_PRIVACY_PRESET,
   getPrivacyPreset,
-  normalizeGuardrails
+  normalizeGuardrails,
+  resolveStatePaths,
+  ensureStateDir
 } = require('./config');
 
 const DEFAULT_QUEUE_TIMEOUT_MS = 5000;
@@ -50,6 +52,19 @@ function isRecoverableTransportError(err) {
     return true;
   }
   return false;
+}
+
+function mergeGuardrailConfigs(base = {}, override = {}) {
+  const b = base && typeof base === 'object' ? base : {};
+  const o = override && typeof override === 'object' ? override : {};
+  return {
+    ...b,
+    ...o,
+    schedule: { ...(b.schedule || {}), ...(o.schedule || {}) },
+    thermal: { ...(b.thermal || {}), ...(o.thermal || {}) },
+    power: { ...(b.power || {}), ...(o.power || {}) },
+    gameMode: { ...(b.gameMode || {}), ...(o.gameMode || {}) }
+  };
 }
 
 function tryRequireOptional(relativePath, exportName) {
@@ -124,6 +139,13 @@ class ComputeSea extends EventEmitter {
       : DEFAULT_TELEMETRY_POLL_MS;
     this.sessionEpoch = options.sessionEpoch !== undefined ? options.sessionEpoch : 1;
     this.rotateAfterShards = options.rotateAfterShards || 0;
+    this.autoDiscover = Boolean(options.autoDiscover);
+    this.dataDir = options.dataDir || null;
+    this.persistLedger = Boolean(options.persistLedger);
+    this._statePaths = resolveStatePaths({ dataDir: this.dataDir });
+    this.ledgerFile = (typeof options.ledgerFile === 'string' && options.ledgerFile.trim())
+      ? path.resolve(options.ledgerFile.trim())
+      : (this.persistLedger ? this._statePaths.ledgerFile : null);
 
     if (!Number.isFinite(this.defaultQueueTimeoutMs) || this.defaultQueueTimeoutMs <= 0) {
       throw new RangeError('Invalid queueTimeoutMs/deadlineMs: must be a positive finite number');
@@ -146,7 +168,10 @@ class ComputeSea extends EventEmitter {
       if (P2PNodeClass) {
         const mergedP2POptions = {
           ...(activePreset.requireHandshakeSignature ? { requireHandshakeSignature: true } : {}),
+          noPexShare: !activePreset.allowPex,
+          ...(activePreset.strictTransport ? { requireEphemeralKey: true } : {}),
           ...(options.p2pOptions || {}),
+          privacyMode: activePreset.id,
           crypto: this.crypto
         };
         this.p2pNode = new P2PNodeClass(mergedP2POptions);
@@ -158,6 +183,7 @@ class ComputeSea extends EventEmitter {
       : ((this.p2pNode && this.p2pNode.nodeId) ? this.p2pNode.nodeId : this.crypto.nodeId);
 
     const routerOptions = {
+      guardrails: this.guardrails,
       ...(options.maxCpuThreshold !== undefined ? { maxCpuThreshold: options.maxCpuThreshold } : {}),
       ...(options.minFreeMemRatio !== undefined ? { minFreeMemRatio: options.minFreeMemRatio } : {}),
       ...(options.routerOptions || {})
@@ -167,9 +193,19 @@ class ComputeSea extends EventEmitter {
     }
     this.router = options.router || new GridRouter(this.nodeId, routerOptions);
 
+    if (this.p2pNode && !options.p2pNode) {
+      const explicitLimiter = options.p2pOptions && options.p2pOptions.bandwidthLimiter !== undefined;
+      if (!explicitLimiter && !this.p2pNode.bandwidthLimiter && this.router &&
+          (typeof this.router.consumeBandwidth === 'function' || typeof this.router.canConsumeBandwidth === 'function')) {
+        this.p2pNode.bandwidthLimiter = this.router;
+      }
+    }
+
     const sandboxOptions = {
       maxMemoryMb: this.guardrails.maxMemoryMb,
+      maxExecutionMs: this.defaultShardTimeoutMs,
       privacyMode: activePreset.sandboxPrivacyMode,
+      isolatePerRequester: Boolean(activePreset.isolatePerRequester),
       ...(options.sandboxOptions || {})
     };
     this.sandbox = options.sandbox || new StandbySandbox(sandboxOptions);
@@ -177,7 +213,9 @@ class ComputeSea extends EventEmitter {
     this.ledger = null;
     if (options.ledger !== undefined) {
       this.ledger = options.ledger;
-    } else if (options.enableLedger === true) {
+    } else if (this.persistLedger && this.ledgerFile && fs.existsSync(this.ledgerFile)) {
+      this.loadLedger(this.ledgerFile, options.ledgerOptions || {});
+    } else if (options.enableLedger === true || this.persistLedger) {
       const LedgerClass = this._resolveLedgerClass();
       if (LedgerClass) {
         this.ledger = new LedgerClass(options.ledgerOptions || {});
@@ -195,6 +233,9 @@ class ComputeSea extends EventEmitter {
     this._pendingKeyRotations = new Map();
     this._pendingP2PShards = new Map();
     this._handledP2PMessages = new Set();
+    this._localActiveShards = new Map();
+    this._lanDiscovery = null;
+    this._capabilityGossip = null;
 
     this._workloads = new Map();
     this._shardTrackers = new Map();
@@ -233,6 +274,32 @@ class ComputeSea extends EventEmitter {
   static getCapabilities() {
     const P2PNodeClass = tryRequireOptional('./node', 'P2PNode');
     const LedgerClass = tryRequireOptional('./ledger', 'ProofOfComputeLedger');
+    const wasmMod = tryRequireOptional('./wasm');
+    const wasm = Boolean(wasmMod && typeof wasmMod.WasmEngine === 'function');
+    let wasi = false;
+    if (wasm) {
+      if (typeof wasmMod.isWasiAvailable === 'function') {
+        try { wasi = Boolean(wasmMod.isWasiAvailable()); } catch { wasi = false; }
+      } else {
+        try {
+          const wasiMod = require('node:wasi');
+          wasi = Boolean(wasiMod && typeof wasiMod.WASI === 'function');
+        } catch {
+          wasi = false;
+        }
+      }
+    }
+    const relay = Boolean(
+      tryRequireOptional('./transport/relay', 'BlindedRelayClient') ||
+      tryRequireOptional('./transport/relay', 'BlindedRelayServer')
+    );
+    const dag = typeof ComputeSea.prototype.submitDAG === 'function';
+    const quorum = Boolean(
+      GridRouter &&
+      GridRouter.prototype &&
+      typeof GridRouter.prototype.evaluateConsensus === 'function' &&
+      typeof GridRouter.prototype.triggerEndgame === 'function'
+    );
     const sandboxProto = StandbySandbox && StandbySandbox.prototype;
     let version = '1.0.0';
     try {
@@ -251,11 +318,17 @@ class ComputeSea extends EventEmitter {
       ),
       p2p: Boolean(P2PNodeClass),
       ledger: Boolean(LedgerClass),
-      wasm: Boolean(tryRequireOptional('./wasm', 'WasmEngine')),
+      wasm,
+      wasi,
+      dag,
+      quorum,
+      relay,
+      quic: isQuicAvailable(),
       dht: Boolean(tryRequireOptional('./dht', 'KademliaDHT')),
       nat: Boolean(tryRequireOptional('./transport/nat', 'StunClient')),
       websocket: Boolean(tryRequireOptional('./transport/websocket', 'WebSocketServer')),
       gateway: Boolean(tryRequireOptional('./gateway', 'OpenSideGateway')),
+      mcp: Boolean(tryRequireOptional('./mcp', 'OpenSideMcpServer')),
       checkpoint: Boolean(tryRequireOptional('./checkpoint', 'CheckpointManager')),
       daemon: Boolean(tryRequireOptional('./daemon', 'OpenSideDaemon')),
       ui: Boolean(tryRequireOptional('./ui', 'OpenSideUI')),
@@ -380,6 +453,76 @@ class ComputeSea extends EventEmitter {
   }
 
   /**
+   * Loads and verifies a persisted ProofOfComputeLedger snapshot from disk (AppData ledger.json).
+   * Validates Ed25519 signature (if signed) and hash-chained auditLog fail-closed.
+   * @param {string} [filePath]
+   * @param {object} [ledgerOptions]
+   * @returns {object} ProofOfComputeLedger instance
+   */
+  loadLedger(filePath = this.ledgerFile, ledgerOptions = {}) {
+    const targetPath = typeof filePath === 'string' && filePath.trim()
+      ? path.resolve(filePath.trim())
+      : (this.ledgerFile || this._statePaths.ledgerFile);
+    const LedgerClass = this._resolveLedgerClass();
+    if (!LedgerClass) {
+      throw new Error('Cannot load ledger: ProofOfComputeLedger module is unavailable');
+    }
+    const raw = fs.readFileSync(targetPath, 'utf8');
+    const snapshot = JSON.parse(raw);
+    const loaded = LedgerClass.fromState(snapshot, {
+      throwOnInvalidAudit: true,
+      strict: true,
+      ...(ledgerOptions && typeof ledgerOptions === 'object' ? ledgerOptions : {})
+    });
+    const audit = typeof loaded.verifyAuditLog === 'function' ? loaded.verifyAuditLog() : { valid: true };
+    if (!audit || audit.valid !== true) {
+      throw new Error(`Persisted ledger auditLog verification failed: ${audit && audit.error ? audit.error : 'INVALID'}`);
+    }
+    this.ledger = loaded;
+    this.ledgerFile = targetPath;
+    return loaded;
+  }
+
+  /**
+   * Atomically persists the active ProofOfComputeLedger state to AppData ledger.json.
+   * Uses ProofOfComputeLedger.exportState() signed with this node's Ed25519 identity key.
+   * @param {string} [filePath]
+   * @returns {{ filePath: string, totalBalance: number, auditLength: number }}
+   */
+  saveLedger(filePath = this.ledgerFile) {
+    if (!this.ledger) {
+      throw new Error('Cannot save ledger: no ProofOfComputeLedger attached');
+    }
+    if (typeof this.ledger.exportState !== 'function') {
+      throw new Error('Attached ledger does not support exportState()');
+    }
+    const targetPath = typeof filePath === 'string' && filePath.trim()
+      ? path.resolve(filePath.trim())
+      : (this.ledgerFile || this._statePaths.ledgerFile);
+    ensureStateDir(path.dirname(targetPath));
+
+    const snapshot = this.ledger.exportState({
+      privateKey: this.crypto.identityPrivateKey,
+      publicKey: this.crypto.identityPublicKey
+    });
+    const payload = JSON.stringify(snapshot, null, 2) + '\n';
+    const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
+    try {
+      fs.renameSync(tmpPath, targetPath);
+    } catch {
+      fs.writeFileSync(targetPath, payload, { encoding: 'utf8', mode: 0o600 });
+      try { fs.unlinkSync(tmpPath); } catch {}
+    }
+    this.ledgerFile = targetPath;
+    return {
+      filePath: targetPath,
+      totalBalance: typeof this.ledger.getTotalBalance === 'function' ? this.ledger.getTotalBalance() : 0,
+      auditLength: Array.isArray(this.ledger.auditLog) ? this.ledger.auditLog.length : 0
+    };
+  }
+
+  /**
    * Seeds or credits an account balance on the attached ledger safely.
    */
   fundAccount(nodeId, amount) {
@@ -438,9 +581,9 @@ class ComputeSea extends EventEmitter {
     }
     const raw = this.getTelemetry();
     const loadPct = Math.round((raw.cpuLoad || 0) * 100);
-    const loadBucket = loadPct <= 10 ? '0-10%' : (loadPct <= 25 ? '11-25%' : (loadPct <= 50 ? '26-50%' : '50%+'));
+    const loadBucket = loadPct <= 25 ? 'LOW' : (loadPct <= 60 ? 'MEDIUM' : 'HIGH');
     const memPct = Math.round((raw.freeMemRatio || 0) * 100);
-    const memBucket = memPct >= 50 ? '50%+' : (memPct >= 25 ? '25-49%' : (memPct >= 10 ? '10-24%' : '<10%'));
+    const memBucket = memPct >= 50 ? 'HIGH' : (memPct >= 20 ? 'MEDIUM' : 'LOW');
     const cores = raw.cpuCount || 1;
     const tier = cores >= 16 ? 'TIER_1' : (cores >= 6 ? 'TIER_2' : 'TIER_3');
     return {
@@ -483,17 +626,56 @@ class ComputeSea extends EventEmitter {
     this.allowLocalLoopback = preset.allowLocalLoopback;
     if (this.sandbox) {
       this.sandbox.privacyMode = preset.sandboxPrivacyMode;
+      this.sandbox.isolatePerRequester = Boolean(preset.isolatePerRequester);
+    }
+    if (this.p2pNode) {
+      if (typeof this.p2pNode._setPrivacyMode === 'function') this.p2pNode._setPrivacyMode(preset.id);
+      this.p2pNode.noPexShare = !preset.allowPex;
+      this.p2pNode.requireEphemeralKey = Boolean(preset.strictTransport);
+    }
+    if (preset.id !== 'balanced') {
+      if (this._lanDiscovery && typeof this._lanDiscovery.stop === 'function') {
+        Promise.resolve(this._lanDiscovery.stop()).catch(() => {});
+        this._lanDiscovery = null;
+      }
+      if (this._capabilityGossip) {
+        try {
+          if (typeof this._capabilityGossip.close === 'function') this._capabilityGossip.close();
+          else if (typeof this._capabilityGossip.stop === 'function') this._capabilityGossip.stop();
+        } catch {}
+        this._capabilityGossip = null;
+      }
     }
     this.emit('privacyPresetChanged', { preset: preset.id, label: preset.label });
     return preset;
   }
 
   updateGuardrails(nextGuardrails = {}) {
-    const normalized = normalizeGuardrails({ ...this.guardrails, ...nextGuardrails });
+    const normalized = normalizeGuardrails(mergeGuardrailConfigs(this.guardrails, nextGuardrails));
     this.guardrails = normalized;
     if (this.router) {
-      this.router.maxCpuThreshold = normalized.maxCpuThreshold;
-      this.router.minFreeMemRatio = normalized.minFreeMemRatio;
+      if (typeof this.router.updateGuardrails === 'function') {
+        this.router.updateGuardrails(normalized);
+      } else {
+        this.router.maxCpuThreshold = normalized.maxCpuThreshold;
+        this.router.minFreeMemRatio = normalized.minFreeMemRatio;
+      }
+    }
+    if (this.sandbox) {
+      this.sandbox.maxMemoryMb = normalized.maxMemoryMb;
+    }
+    for (const worker of this._localWorkers.values()) {
+      if (worker.router) {
+        if (typeof worker.router.updateGuardrails === 'function') {
+          worker.router.updateGuardrails(normalized);
+        } else {
+          worker.router.maxCpuThreshold = normalized.maxCpuThreshold;
+          worker.router.minFreeMemRatio = normalized.minFreeMemRatio;
+        }
+      }
+      if (worker.sandbox) {
+        worker.sandbox.maxMemoryMb = normalized.maxMemoryMb;
+      }
     }
     this.emit('guardrailsUpdated', normalized);
     return normalized;
@@ -790,9 +972,26 @@ class ComputeSea extends EventEmitter {
       throw new Error('Cannot add worker: ComputeSea is closed');
     }
 
+    const activePreset = getPrivacyPreset(this.privacyPreset);
+    const workerGuardrails = normalizeGuardrails(mergeGuardrailConfigs(this.guardrails, {
+      ...(options.guardrails || {}),
+      ...(options.maxCpuThreshold !== undefined ? { maxCpuThreshold: options.maxCpuThreshold } : {}),
+      ...(options.minFreeMemRatio !== undefined ? { minFreeMemRatio: options.minFreeMemRatio } : {}),
+      ...(options.maxConcurrentShards !== undefined ? { maxConcurrentShards: options.maxConcurrentShards } : {})
+    }));
+
     let workerCrypto = options.crypto || new MeshCryptoEngine(options.cryptoOptions);
-    const workerSandbox = options.sandbox || new StandbySandbox(options.sandboxOptions);
+    const workerSandbox = options.sandbox || new StandbySandbox({
+      maxMemoryMb: workerGuardrails.maxMemoryMb,
+      maxExecutionMs: this.defaultShardTimeoutMs,
+      privacyMode: activePreset.sandboxPrivacyMode,
+      isolatePerRequester: Boolean(activePreset.isolatePerRequester),
+      ...(options.sandboxOptions || {})
+    });
     const workerRouter = options.router || new GridRouter(workerCrypto.nodeId, {
+      guardrails: workerGuardrails,
+      ...(options.maxCpuThreshold !== undefined ? { maxCpuThreshold: options.maxCpuThreshold } : {}),
+      ...(options.minFreeMemRatio !== undefined ? { minFreeMemRatio: options.minFreeMemRatio } : {}),
       ...(options.routerOptions || {}),
       os: options.os || (options.routerOptions && options.routerOptions.os)
     });
@@ -922,10 +1121,33 @@ class ComputeSea extends EventEmitter {
     workerP2P._computeSeaWorkerBound = true;
     const workerId = workerP2P.nodeId || workerCrypto.nodeId;
     const processed = new Set();
+    const activeExecutions = new Map();
+
+    const handleCancel = (cancelInfo) => {
+      const shardId = cancelInfo && typeof cancelInfo === 'object' ? cancelInfo.shardId : cancelInfo;
+      if (typeof shardId !== 'string' || !shardId) return;
+      const active = activeExecutions.get(shardId);
+      if (active) {
+        active.aborted = true;
+        try { active.abortController.abort(new Error(`Shard ${shardId} cancelled`)); } catch {}
+      }
+      if (opts.wasmEngine && typeof opts.wasmEngine.cancel === 'function') {
+        try { opts.wasmEngine.cancel(shardId); } catch {}
+      }
+      this.emit('workerShardCancelled', { workerId, shardId });
+    };
+
+    workerP2P.on('cancelShard', handleCancel);
+    workerP2P.on('CANCEL', handleCancel);
 
     const onDispatch = async (arg1, arg2, arg3) => {
       const msg = extractIncomingMessage(arg1, arg2, arg3);
-      if (!msg || msg.type !== 'SHARD_DISPATCH') return;
+      if (!msg) return;
+      if (msg.type === 'CANCEL') {
+        handleCancel(msg.payload);
+        return;
+      }
+      if (msg.type !== 'SHARD_DISPATCH') return;
 
       const payload = msg.payload || {};
       const shard = payload.shard;
@@ -939,6 +1161,10 @@ class ComputeSea extends EventEmitter {
         const first = processed.values().next().value;
         processed.delete(first);
       }
+
+      const abortController = new AbortController();
+      const execState = { abortController, aborted: false };
+      activeExecutions.set(shard.shardId, execState);
 
       try {
         if (opts.checkHostTelemetry) {
@@ -955,7 +1181,13 @@ class ComputeSea extends EventEmitter {
           }
         }
 
-        const execResult = await this._runSandboxExecution(workerSandbox, shard, payload.execOptions || {});
+        const execResult = await this._runSandboxExecution(workerSandbox, shard, {
+          ...(payload.execOptions || {}),
+          signal: abortController.signal
+        });
+        if (execState.aborted || abortController.signal.aborted) {
+          return;
+        }
         const workerPocSecret = (typeof workerP2P.getSessionKey === 'function' ? workerP2P.getSessionKey(requesterId, payload.epoch) : null) ||
           (payload.requesterPublicKey && typeof workerCrypto.deriveSessionKey === 'function'
             ? workerCrypto.deriveSessionKey(payload.requesterPublicKey, { epoch: payload.epoch ?? 1 })
@@ -974,6 +1206,9 @@ class ComputeSea extends EventEmitter {
           workerPublicKey: workerCrypto.publicKey
         });
       } catch (err) {
+        if (execState.aborted || abortController.signal.aborted || (err && err.code === 'ERR_SHARD_CANCELLED')) {
+          return;
+        }
         try {
           await workerP2P.sendEncryptedMessage(requesterId, 'SHARD_ERROR', {
             dispatchId: payload.dispatchId,
@@ -985,6 +1220,10 @@ class ComputeSea extends EventEmitter {
         } catch {
           // Ignore send failure if requester socket already closed
         }
+      } finally {
+        if (activeExecutions.get(shard.shardId) === execState) {
+          activeExecutions.delete(shard.shardId);
+        }
       }
     };
 
@@ -992,15 +1231,91 @@ class ComputeSea extends EventEmitter {
     workerP2P.on('SHARD_DISPATCH', (payload, peerId) => onDispatch('SHARD_DISPATCH', payload, peerId));
   }
 
-  async start() {
+  async start(startOptions = {}) {
+    let listening = null;
     if (this.p2pNode && typeof this.p2pNode.listen === 'function' && !this.p2pNode.server?.listening) {
-      return this.p2pNode.listen();
+      listening = await this.p2pNode.listen();
     }
-    return null;
+
+    const shouldDiscover = startOptions && startOptions.autoDiscover !== undefined
+      ? Boolean(startOptions.autoDiscover)
+      : this.autoDiscover;
+
+    if (shouldDiscover && this.privacyPreset === 'balanced' && this.p2pNode) {
+      const LanDiscoveryClass = tryRequireOptional('./node', 'LanDiscovery');
+      if (LanDiscoveryClass && !this._lanDiscovery) {
+        try {
+          const listenPort = (listening && listening.port) || this.p2pNode.port || 0;
+          this._lanDiscovery = new LanDiscoveryClass({
+            privacyMode: this.privacyPreset,
+            nodeId: this.nodeId,
+            publicKey: this.crypto.publicKey,
+            identityPublicKey: this.crypto.identityPublicKeyHex,
+            listenPort,
+            crypto: this.crypto,
+            capabilities: this.getPublicTelemetry(),
+            multicastAddress: startOptions.multicastAddress || '239.255.79.83',
+            port: startOptions.multicastPort !== undefined ? startOptions.multicastPort : 41234,
+            ...(startOptions.lanDiscoveryOptions || {})
+          });
+          this._lanDiscovery.on('warn', () => {});
+          this._lanDiscovery.on('peerDiscovered', (peerInfo) => {
+            if (peerInfo && peerInfo.nodeId && peerInfo.nodeId !== this.nodeId && peerInfo.publicKey) {
+              if (!this.router.peerTable.has(peerInfo.nodeId)) {
+                try {
+                  this.registerPeer(peerInfo.nodeId, peerInfo.publicKey, {
+                    host: peerInfo.host || peerInfo.address || '127.0.0.1',
+                    port: peerInfo.port,
+                    standbyReady: true,
+                    ...(peerInfo.capabilities && typeof peerInfo.capabilities === 'object' ? peerInfo.capabilities : {})
+                  });
+                } catch {}
+              }
+              this.emit('peerDiscovered', peerInfo);
+            }
+          });
+          if (typeof this._lanDiscovery.start === 'function') {
+            await this._lanDiscovery.start().catch(() => {});
+          }
+        } catch {
+          this._lanDiscovery = null;
+        }
+      }
+
+      const CapabilityGossipClass = tryRequireOptional('./gossip', 'CapabilityGossip');
+      if (CapabilityGossipClass && !this._capabilityGossip) {
+        try {
+          this._capabilityGossip = new CapabilityGossipClass({
+            nodeId: this.nodeId,
+            privacyMode: this.privacyPreset
+          });
+          if (typeof this._capabilityGossip.attachNode === 'function') {
+            this._capabilityGossip.attachNode(this.p2pNode);
+          }
+          if (typeof this._capabilityGossip.publishLocal === 'function') {
+            this._capabilityGossip.publishLocal(this.getPublicTelemetry());
+          }
+          this._capabilityGossip.on('peerUpdated', (ev) => {
+            if (ev && ev.peerId && ev.peerId !== this.nodeId && ev.capability && this.router.peerTable.has(ev.peerId)) {
+              try { this.router.updatePeerTelemetry(ev.peerId, ev.capability); } catch {}
+            }
+            this.emit('gossipPeerUpdated', ev);
+          });
+        } catch {
+          this._capabilityGossip = null;
+        }
+      }
+    }
+
+    return listening;
   }
 
   async listen() {
     return this.start();
+  }
+
+  async stop() {
+    return this.close();
   }
 
   _failPendingP2PShardsForPeer(peerId, reasonMessage) {
@@ -1191,23 +1506,82 @@ class ComputeSea extends EventEmitter {
   }
 
   async _runSandboxExecution(sandbox, shard, options = {}) {
-    if (typeof sandbox.validateTaskCode === 'function') {
-      const validation = sandbox.validateTaskCode(shard.taskCode);
-      if (!validation || validation.valid !== true) {
-        const err = new Error(validation && validation.error ? validation.error : 'Task code failed static AST validation');
-        err.code = 'SANDBOX_VALIDATION_FAILED';
-        throw err;
+    const signal = options && options.signal ? options.signal : null;
+    if (signal && signal.aborted) {
+      const abortErr = new Error(`Shard ${shard && shard.shardId ? shard.shardId : ''} cancelled`);
+      abortErr.code = 'ERR_SHARD_CANCELLED';
+      throw abortErr;
+    }
+
+    const timeoutMs = options.timeoutMs !== undefined ? options.timeoutMs : options.shardTimeoutMs;
+
+    const runCore = async () => {
+      if (shard && shard.wasmBinary) {
+        const WasmEngineClass = tryRequireOptional('./wasm', 'WasmEngine');
+        if (!WasmEngineClass) {
+          throw Object.assign(new Error('WasmEngine unavailable for wasmBinary shard'), { code: 'WASM_UNAVAILABLE' });
+        }
+        const engine = options.wasmEngine || new WasmEngineClass({ maxExecutionMs: timeoutMs || this.defaultShardTimeoutMs });
+        return engine.executeIsolatedWasmAsync({
+          shardId: shard.shardId,
+          wasmBinary: shard.wasmBinary,
+          exportName: shard.exportName || 'main',
+          args: Array.isArray(shard.args) ? shard.args : (Array.isArray(shard.inputData) ? shard.inputData : []),
+          inputData: shard.inputData,
+          mode: shard.mode || (shard.runtime === 'wasi' ? 'wasi-preview1' : 'raw'),
+          timeoutMs: timeoutMs || this.defaultShardTimeoutMs,
+          signal
+        });
       }
+
+      if (typeof sandbox.validateTaskCode === 'function') {
+        const validation = sandbox.validateTaskCode(shard.taskCode);
+        if (!validation || validation.valid !== true) {
+          const err = new Error(validation && validation.error ? validation.error : 'Task code failed static AST validation');
+          err.code = 'SANDBOX_VALIDATION_FAILED';
+          throw err;
+        }
+      }
+
+      if (typeof sandbox.executeIsolatedShardAsync === 'function' && options.syncSandbox !== true) {
+        return sandbox.executeIsolatedShardAsync(shard, {
+          timeoutMs,
+          memoryLimitMb: options.memoryLimitMb
+        });
+      }
+
+      return sandbox.executeIsolatedShard(shard);
+    };
+
+    if (!signal) {
+      return runCore();
     }
 
-    if (typeof sandbox.executeIsolatedShardAsync === 'function' && options.syncSandbox !== true) {
-      return sandbox.executeIsolatedShardAsync(shard, {
-        timeoutMs: options.timeoutMs,
-        memoryLimitMb: options.memoryLimitMb
-      });
-    }
-
-    return sandbox.executeIsolatedShard(shard);
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        const abortErr = new Error(`Shard ${shard && shard.shardId ? shard.shardId : ''} cancelled`);
+        abortErr.code = 'ERR_SHARD_CANCELLED';
+        reject(abortErr);
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      runCore().then(
+        (res) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          resolve(res);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          reject(err);
+        }
+      );
+    });
   }
 
   _checkRequesterCredit(requesterId, partitions, options = {}) {
@@ -1319,6 +1693,22 @@ class ComputeSea extends EventEmitter {
     const chunkSize = options.chunkSize !== undefined ? options.chunkSize : this.defaultChunkSize;
     const requesterId = options.requesterId || this.nodeId;
     const failClosed = options.failClosed !== undefined ? Boolean(options.failClosed) : this.failClosed;
+    const verifyMode = options.verifyMode !== undefined ? String(options.verifyMode) : 'poc';
+    if (verifyMode !== 'poc' && verifyMode !== 'quorum') {
+      throw new RangeError(`Invalid verifyMode "${verifyMode}": must be 'poc' or 'quorum'`);
+    }
+    const quorumSize = options.quorumSize !== undefined ? options.quorumSize : 3;
+    if (!Number.isSafeInteger(quorumSize) || quorumSize < 2) {
+      throw new RangeError('Invalid quorumSize: must be an integer >= 2');
+    }
+    const quorumFallback = options.quorumFallback !== undefined ? String(options.quorumFallback) : 'fail';
+    if (quorumFallback !== 'fail' && quorumFallback !== 'best-effort') {
+      throw new RangeError(`Invalid quorumFallback "${quorumFallback}": must be 'fail' or 'best-effort'`);
+    }
+    const speculativeEndgame = options.speculativeEndgame !== undefined
+      ? Boolean(options.speculativeEndgame)
+      : (verifyMode === 'quorum');
+
     const deadlineMs = options.deadlineMs !== undefined
       ? options.deadlineMs
       : (options.queueTimeoutMs !== undefined
@@ -1329,25 +1719,30 @@ class ComputeSea extends EventEmitter {
       throw new RangeError('Invalid deadlineMs/queueTimeoutMs: must be a positive finite number');
     }
 
-    // 1. Partition deterministically via GridRouter (validates taskCode, datasetArray, chunkSize)
-    const rawPartitions = this.router.createTaskPartitions(taskCode, datasetArray, chunkSize);
+    // 1. Partition deterministically via GridRouter (or wrap single direct DAG shard)
+    const rawPartitions = options._directShard
+      ? [options._directShard]
+      : this.router.createTaskPartitions(taskCode, datasetArray, chunkSize);
     const workloadId = crypto.randomUUID();
     const startTime = performance.now();
 
     // 2. Fail-closed static AST pre-validation before any dispatch/credit spend when hardened sandbox exists
-    if (typeof this.sandbox.validateTaskCode === 'function') {
-      const validation = this.sandbox.validateTaskCode(taskCode);
-      if (!validation || validation.valid !== true) {
-        const res = {
-          status: 'REJECTED',
-          reason: 'SANDBOX_VALIDATION_FAILED',
-          error: validation && validation.error ? validation.error : 'Task code rejected by sandbox pre-validator',
-          workloadId,
-          shardCount: rawPartitions.length,
-          results: []
-        };
-        if (options.throwOnError) throw Object.assign(new Error(res.error), { reason: res.reason });
-        return res;
+    if (!options._directShard || options._directShard.taskCode) {
+      const codeToValidate = options._directShard ? options._directShard.taskCode : taskCode;
+      if (typeof this.sandbox.validateTaskCode === 'function') {
+        const validation = this.sandbox.validateTaskCode(codeToValidate);
+        if (!validation || validation.valid !== true) {
+          const res = {
+            status: 'REJECTED',
+            reason: 'SANDBOX_VALIDATION_FAILED',
+            error: validation && validation.error ? validation.error : 'Task code rejected by sandbox pre-validator',
+            workloadId,
+            shardCount: rawPartitions.length,
+            results: []
+          };
+          if (options.throwOnError) throw Object.assign(new Error(res.error), { reason: res.reason });
+          return res;
+        }
       }
     }
 
@@ -1365,30 +1760,40 @@ class ComputeSea extends EventEmitter {
       };
     }
 
-    // 3. Fail-closed pre-dispatch credit check via ProofOfComputeLedger when attached
-    const creditCheck = this._checkRequesterCredit(requesterId, rawPartitions, options);
-    if (!creditCheck.ok) {
-      const res = {
-        status: 'REJECTED',
-        reason: 'INSUFFICIENT_CREDIT_BALANCE',
-        error: creditCheck.error,
-        workloadId,
-        requesterId,
-        requiredCredit: creditCheck.estimatedCost,
-        availableCredit: creditCheck.balance,
-        shardCount: rawPartitions.length,
-        results: []
-      };
-      if (options.throwOnError) throw Object.assign(new Error(res.error), { reason: res.reason });
-      return res;
-    }
-
-    // 4. Refresh any OS-monitored local workers before selecting peers
+    // 3. Refresh any OS-monitored local workers before selecting peers
     this._refreshLocalWorkerTelemetry();
 
-    // 5. Evaluate node availability & policy
+    // 4. Evaluate node availability & quorum policy
     const peerCount = this.router.peerTable.size;
-    const readyNodes = this.router.selectOptimalNodes(rawPartitions[0].shardId, 1);
+    const readyNodes = verifyMode === 'quorum'
+      ? this.router.selectOptimalNodes(rawPartitions[0].shardId, quorumSize)
+      : this.router.selectOptimalNodes(rawPartitions[0].shardId, 1);
+
+    let effectiveQuorumSize = 1;
+    if (verifyMode === 'quorum') {
+      if (readyNodes.length < quorumSize) {
+        if (quorumFallback === 'fail') {
+          const reason = peerCount === 0
+            ? 'FAIL_CLOSED_NO_NODES'
+            : (readyNodes.length === 0 && failClosed ? 'ALL_PEERS_BUSY_OR_SHEDDING' : 'INSUFFICIENT_QUORUM_PEERS');
+          const res = {
+            status: 'REJECTED',
+            reason,
+            error: `Quorum (${quorumSize}) requires ${quorumSize} ready peers, found ${readyNodes.length}`,
+            workloadId,
+            shardCount: rawPartitions.length,
+            requiredPeers: quorumSize,
+            availablePeers: readyNodes.length,
+            results: []
+          };
+          if (options.throwOnError) throw Object.assign(new Error(res.error), { reason: res.reason });
+          return res;
+        }
+        effectiveQuorumSize = Math.max(1, readyNodes.length);
+      } else {
+        effectiveQuorumSize = quorumSize;
+      }
+    }
 
     if (peerCount === 0 && failClosed) {
       const res = {
@@ -1416,6 +1821,27 @@ class ComputeSea extends EventEmitter {
       return res;
     }
 
+    // 5. Fail-closed pre-dispatch credit check via ProofOfComputeLedger when attached
+    const creditCheckPartitions = verifyMode === 'quorum'
+      ? rawPartitions.flatMap((p) => Array.from({ length: effectiveQuorumSize }, () => p))
+      : rawPartitions;
+    const creditCheck = this._checkRequesterCredit(requesterId, creditCheckPartitions, options);
+    if (!creditCheck.ok) {
+      const res = {
+        status: 'REJECTED',
+        reason: 'INSUFFICIENT_CREDIT_BALANCE',
+        error: creditCheck.error,
+        workloadId,
+        requesterId,
+        requiredCredit: creditCheck.estimatedCost,
+        availableCredit: creditCheck.balance,
+        shardCount: rawPartitions.length,
+        results: []
+      };
+      if (options.throwOnError) throw Object.assign(new Error(res.error), { reason: res.reason });
+      return res;
+    }
+
     // Avoid shardId collision in GridRouter.inFlightShards if an identical task/dataset shard is currently active
     for (const part of rawPartitions) {
       if (this._activeRawPartitionIds.has(part.shardId)) {
@@ -1432,8 +1858,8 @@ class ComputeSea extends EventEmitter {
       }
     }
 
-    // Salt shardId per workload to prevent cross-workload collisions
-    const partitions = rawPartitions.map((rawShard) => {
+    // Salt shardId per workload to prevent cross-workload collisions; expand replicas in quorum mode
+    const basePartitions = rawPartitions.map((rawShard) => {
       const saltedShardId = crypto.createHash('sha256')
         .update(`${workloadId}:${rawShard.shardId}:${rawShard.index}`)
         .digest('hex');
@@ -1443,6 +1869,48 @@ class ComputeSea extends EventEmitter {
         rawShardId: rawShard.shardId
       };
     });
+
+    const quorumGroups = new Map();
+    let partitions;
+    if (verifyMode === 'quorum') {
+      partitions = [];
+      for (const basePart of basePartitions) {
+        const selectedPeers = this.router.selectOptimalNodes(basePart.shardId, effectiveQuorumSize);
+        const replicaList = [];
+        const assignedPeerIds = selectedPeers.map((p) => p.nodeId);
+        for (let rIdx = 0; rIdx < effectiveQuorumSize; rIdx++) {
+          const replicaShardId = `${basePart.shardId}#r${rIdx}`;
+          const preferredPeerId = assignedPeerIds[rIdx];
+          const excludedPeerIds = assignedPeerIds.filter((_, idx) => idx !== rIdx);
+          const replica = {
+            ...basePart,
+            shardId: replicaShardId,
+            baseShardId: basePart.shardId,
+            replicaIndex: rIdx,
+            ...(preferredPeerId ? { preferredPeerId } : {}),
+            ...(excludedPeerIds.length > 0 ? { excludedPeerIds } : {})
+          };
+          partitions.push(replica);
+          replicaList.push(replica);
+          if (speculativeEndgame && preferredPeerId && typeof this.router.registerSpeculativeReplica === 'function') {
+            this.router.registerSpeculativeReplica(basePart.shardId, preferredPeerId);
+          }
+        }
+        quorumGroups.set(basePart.shardId, {
+          baseShardId: basePart.shardId,
+          index: basePart.index,
+          effectiveQuorumSize,
+          majorityNeeded: Math.floor(effectiveQuorumSize / 2) + 1,
+          replicas: replicaList,
+          completed: [],
+          failed: [],
+          consensusSettled: false,
+          consensus: null
+        });
+      }
+    } else {
+      partitions = basePartitions;
+    }
 
     // Real escrow reservation per partition in ProofOfComputeLedger when available
     const reservedEscrowShardIds = [];
@@ -1487,9 +1955,15 @@ class ComputeSea extends EventEmitter {
     const workload = {
       id: workloadId,
       requesterId,
+      verifyMode,
+      quorumSize: effectiveQuorumSize,
+      speculativeEndgame,
+      quorumGroups,
+      partitionCount: basePartitions.length,
       partitions,
       rawShardIds: new Set(rawPartitions.map((p) => p.shardId)),
       shardIds: new Set(partitions.map((p) => p.shardId)),
+      settledShardIds: new Set(),
       reservedEscrowShardIds: new Set(reservedEscrowShardIds),
       options,
       startTime,
@@ -1631,10 +2105,14 @@ class ComputeSea extends EventEmitter {
   _refreshLocalWorkerTelemetry() {
     for (const [peerId, descriptor] of this._peerRegistry.entries()) {
       if (descriptor && descriptor.router && descriptor.checkHostTelemetry) {
-        const live = descriptor.router.getHardwareTelemetry();
+        const gate = typeof descriptor.router.canAcceptShard === 'function'
+          ? descriptor.router.canAcceptShard()
+          : null;
+        const live = gate ? gate.telemetry : descriptor.router.getHardwareTelemetry();
+        const standbyReady = gate ? Boolean(gate.accepted) : live.standbyReady;
         try {
           this.router.updatePeerTelemetry(peerId, {
-            standbyReady: live.standbyReady,
+            standbyReady,
             cpuLoad: live.cpuLoad,
             freeMemRatio: live.freeMemRatio,
             freeMemBytes: live.freeMemBytes
@@ -1652,8 +2130,325 @@ class ComputeSea extends EventEmitter {
       reason === 'MEMORY_EXHAUSTED' ||
       reason === 'CPU_AND_MEMORY_EXHAUSTED' ||
       reason === 'LOAD_SHEDDING' ||
-      reason === 'TELEMETRY_INVALID'
+      reason === 'TELEMETRY_INVALID' ||
+      reason === 'OUTSIDE_SCHEDULE' ||
+      reason === 'SCHEDULE_USER_ACTIVE' ||
+      reason === 'POWER_ON_BATTERY' ||
+      reason === 'BATTERY_LOW' ||
+      reason === 'THERMAL_THROTTLED' ||
+      reason === 'GAME_MODE_ACTIVE' ||
+      reason === 'GPU_BUSY' ||
+      reason === 'EVENT_LOOP_LAG'
     );
+  }
+
+  _cancelReplicaExecution(replicaShardId, peerId) {
+    if (this.router) {
+      if (typeof this.router.removeQueuedShard === 'function') {
+        this.router.removeQueuedShard(replicaShardId);
+      }
+      if (this.router.inFlightShards && this.router.inFlightShards.has(replicaShardId)) {
+        this.router.completeShard(replicaShardId);
+      }
+    }
+    this._activeShardIds.delete(replicaShardId);
+    this._shardTrackers.delete(replicaShardId);
+
+    for (const [key, pending] of this._pendingP2PShards.entries()) {
+      if (pending && (pending.shardId === replicaShardId || key === replicaShardId)) {
+        clearTimeout(pending.timer);
+        this._pendingP2PShards.delete(key);
+        try {
+          pending.reject(Object.assign(new Error(`Replica ${replicaShardId} cancelled`), {
+            code: 'ERR_SHARD_CANCELLED',
+            recoverable: false
+          }));
+        } catch {}
+      }
+    }
+
+    const localCtl = this._localActiveShards.get(replicaShardId);
+    if (localCtl) {
+      this._localActiveShards.delete(replicaShardId);
+      try { localCtl.abort(new Error(`Replica ${replicaShardId} cancelled`)); } catch {}
+    }
+
+    if (peerId && this.p2pNode && typeof this.p2pNode.sendCancelShard === 'function') {
+      const p2pPeer = typeof this.p2pNode.getPeer === 'function' ? this.p2pNode.getPeer(peerId) : null;
+      if (p2pPeer) {
+        this.p2pNode.sendCancelShard(peerId, replicaShardId).catch(() => {});
+      }
+    }
+  }
+
+  _settleShardOnLedger(workload, shardId, workerId, workerPublicKey, inputData, resultOutput, executionTimeMs, proofOfCompute, pocSecret, index, attempts) {
+    if (!this.ledger) return null;
+    const execMs = typeof executionTimeMs === 'number' && Number.isFinite(executionTimeMs) && executionTimeMs > 0
+      ? executionTimeMs
+      : 1;
+    const inputSize = Array.isArray(inputData) ? inputData.length : 1;
+
+    let settlement;
+    try {
+      const settleParams = {
+        requesterId: workload.requesterId,
+        workerId,
+        shardId,
+        resultData: resultOutput,
+        proofOfCompute,
+        executionMetrics: {
+          executionTimeMs: execMs,
+          inputSize
+        },
+        attestationNonce: `${workload.id}:${index}:${attempts || 1}`,
+        workerPublicKey,
+        inputData
+      };
+      if (pocSecret && pocSecret !== workerPublicKey) {
+        settleParams.hmacSecret = pocSecret;
+      }
+      settlement = this.ledger.verifyAndSettle(settleParams);
+    } catch (ledgerErr) {
+      if (ledgerErr && !ledgerErr.code) {
+        ledgerErr.code = 'LEDGER_SETTLEMENT_FAILED';
+      }
+      if (ledgerErr && typeof ledgerErr === 'object') {
+        ledgerErr.recoverable = false;
+      }
+      throw ledgerErr;
+    }
+
+    if (!settlement || settlement.settled !== true) {
+      const detail = settlement && (settlement.error || settlement.reason) ? `: ${settlement.error || settlement.reason}` : '';
+      const err = new Error(`Ledger settlement rejected for shard ${shardId}${detail}`);
+      err.code = (settlement && settlement.reason) || 'LEDGER_SETTLEMENT_FAILED';
+      err.recoverable = false;
+      throw err;
+    }
+    if (workload.settledShardIds) {
+      workload.settledShardIds.add(shardId);
+    }
+    workload.settlements.push({ shardId, workerId, ...settlement });
+    workload.totalCost += typeof settlement.cost === 'number' ? settlement.cost : 0;
+    return settlement;
+  }
+
+  _tryFinalizeWorkload(workload) {
+    const targetCount = workload.partitionCount !== undefined ? workload.partitionCount : workload.partitions.length;
+    if (workload.results.size === targetCount && !workload.settled) {
+      const collected = Array.from(workload.results.values());
+      const orderedShards = collected.slice().sort((a, b) => a.index - b.index);
+      const aggregatedOutput = (workload.options && workload.options._directOutput)
+        ? orderedShards[0].output
+        : this.router.aggregateResults(collected, targetCount);
+
+      const outcome = {
+        status: 'COMPLETED',
+        workloadId: workload.id,
+        output: aggregatedOutput,
+        shardCount: targetCount,
+        shards: orderedShards,
+        proofs: orderedShards.map((s) => ({
+          shardId: s.shardId,
+          workerId: s.workerId,
+          proofOfCompute: s.proofOfCompute
+        })),
+        settlements: workload.settlements,
+        totalCost: workload.totalCost,
+        durationMs: Number((performance.now() - workload.startTime).toFixed(2))
+      };
+
+      if (workload.verifyMode === 'quorum' && workload.quorumGroups) {
+        outcome.verifyMode = 'quorum';
+        outcome.quorumSize = workload.quorumSize;
+        outcome.consensus = Array.from(workload.quorumGroups.values()).map((g) => ({
+          baseShardId: g.baseShardId,
+          index: g.index,
+          ...(g.consensus || {})
+        }));
+      }
+
+      workload.resolve(outcome);
+    }
+  }
+
+  _handleQuorumReplicaSuccess(workload, shard, peer, execInfo) {
+    const group = workload.quorumGroups && workload.quorumGroups.get(shard.baseShardId);
+    if (!group) return;
+
+    this._activeShardIds.delete(shard.shardId);
+    this._shardTrackers.delete(shard.shardId);
+    this.router.completeShard(shard.shardId);
+
+    if (group.consensusSettled || workload.settled) {
+      if (this.ledger && typeof this.ledger.releaseEscrow === 'function') {
+        try { this.ledger.releaseEscrow(workload.requesterId, undefined, shard.shardId); } catch {}
+      }
+      return;
+    }
+
+    group.completed.push({
+      shardId: shard.shardId,
+      index: shard.index,
+      attempts: shard.attempts,
+      peerId: peer.nodeId,
+      workerId: peer.nodeId,
+      output: execInfo.output,
+      executionTimeMs: execInfo.executionTimeMs,
+      proofOfCompute: execInfo.proofOfCompute,
+      workerPublicKey: execInfo.workerPublicKey,
+      pocSecret: execInfo.pocSecret,
+      inputData: shard.inputData
+    });
+
+    const totalCompleted = group.completed.length;
+    const totalFinished = totalCompleted + group.failed.length;
+    const canEvaluate = workload.speculativeEndgame
+      ? (totalCompleted >= group.majorityNeeded)
+      : (totalFinished >= group.effectiveQuorumSize);
+
+    if (!canEvaluate) {
+      return;
+    }
+
+    let consensus = null;
+    try {
+      const candidate = this.router.evaluateConsensus(group.completed, {
+        requireRegisteredPeers: false, minimumVotes: group.majorityNeeded
+      });
+      if (candidate && Array.isArray(candidate.consensusPeers) && candidate.consensusPeers.length >= group.majorityNeeded) {
+        consensus = candidate;
+      }
+    } catch {
+      consensus = null;
+    }
+
+    if (!consensus) {
+      if (totalFinished >= group.effectiveQuorumSize) {
+        this._failWorkload(
+          workload,
+          'FAILED',
+          'QUORUM_CONSENSUS_FAILED',
+          `Quorum consensus failed for shard ${group.baseShardId} (${totalCompleted}/${group.effectiveQuorumSize} completed without majority ${group.majorityNeeded})`
+        );
+      }
+      return;
+    }
+
+    group.consensusSettled = true;
+    group.consensus = {
+      agreementRatio: consensus.agreementRatio,
+      consensusPeers: consensus.consensusPeers.slice(),
+      dissentingPeers: consensus.dissentingPeers.slice()
+    };
+
+    const consensusPeerSet = new Set(consensus.consensusPeers);
+    let winningRecord = null;
+    const settledReplicas = [];
+
+    for (const entry of group.completed) {
+      if (consensusPeerSet.has(entry.peerId)) {
+        const settlement = this._settleShardOnLedger(
+          workload,
+          entry.shardId,
+          entry.workerId,
+          entry.workerPublicKey,
+          entry.inputData,
+          entry.output,
+          entry.executionTimeMs,
+          entry.proofOfCompute,
+          entry.pocSecret,
+          entry.index,
+          entry.attempts
+        );
+        const rec = {
+          shardId: entry.shardId,
+          index: entry.index,
+          output: entry.output,
+          executionTimeMs: entry.executionTimeMs || 0,
+          proofOfCompute: entry.proofOfCompute,
+          workerId: entry.workerId,
+          settlement
+        };
+        settledReplicas.push(rec);
+        if (!winningRecord) winningRecord = rec;
+      } else if (this.ledger && typeof this.ledger.releaseEscrow === 'function') {
+        try { this.ledger.releaseEscrow(workload.requesterId, undefined, entry.shardId); } catch {}
+      }
+    }
+
+    if (winningRecord) {
+      winningRecord.output = consensus.consensusOutput;
+    }
+
+    if (workload.speculativeEndgame && typeof this.router.triggerEndgame === 'function') {
+      const winningPeerId = winningRecord ? winningRecord.workerId : consensus.consensusPeers[0];
+      this.router.triggerEndgame(group.baseShardId, winningPeerId, (cancelPeerId) => {
+        for (const rep of group.replicas) {
+          if (rep.preferredPeerId === cancelPeerId || (this.router.inFlightShards.get(rep.shardId)?.peerId === cancelPeerId)) {
+            this._cancelReplicaExecution(rep.shardId, cancelPeerId);
+          }
+        }
+      });
+    }
+
+    // Cancel and release unused escrow for any remaining unsettled sibling replicas
+    const finishedReplicaIds = new Set(group.completed.map((c) => c.shardId));
+    for (const rep of group.replicas) {
+      if (!finishedReplicaIds.has(rep.shardId)) {
+        const tracker = this._shardTrackers.get(rep.shardId);
+        const activePeerId = tracker ? tracker.currentPeerId : rep.preferredPeerId;
+        this._cancelReplicaExecution(rep.shardId, activePeerId);
+        if (this.ledger && typeof this.ledger.releaseEscrow === 'function') {
+          try { this.ledger.releaseEscrow(workload.requesterId, undefined, rep.shardId); } catch {}
+        }
+      }
+    }
+
+    if (winningRecord) {
+      workload.results.set(group.baseShardId, winningRecord);
+    }
+    this._tryFinalizeWorkload(workload);
+  }
+
+  _handleQuorumReplicaFailure(workload, shard, err) {
+    const group = workload.quorumGroups && workload.quorumGroups.get(shard.baseShardId);
+    if (!group) return false;
+
+    this._activeShardIds.delete(shard.shardId);
+    this._shardTrackers.delete(shard.shardId);
+    this.router.completeShard(shard.shardId);
+    if (this.ledger && typeof this.ledger.releaseEscrow === 'function') {
+      try { this.ledger.releaseEscrow(workload.requesterId, undefined, shard.shardId); } catch {}
+    }
+
+    if (group.consensusSettled || workload.settled) {
+      return true;
+    }
+
+    group.failed.push({ shardId: shard.shardId, error: err && err.message ? err.message : String(err) });
+    const remainingPossible = group.effectiveQuorumSize - (group.completed.length + group.failed.length);
+    if (group.completed.length + remainingPossible < group.majorityNeeded || remainingPossible === 0) {
+      if (group.completed.length >= group.majorityNeeded) {
+        try {
+          const consensus = this.router.evaluateConsensus(group.completed, {
+            requireRegisteredPeers: false, minimumVotes: group.majorityNeeded
+          });
+          if (consensus && consensus.consensusPeers.length >= group.majorityNeeded) {
+            return true;
+          }
+        } catch {}
+      }
+      if (remainingPossible === 0 || group.completed.length + remainingPossible < group.majorityNeeded) {
+        this._failWorkload(
+          workload,
+          'FAILED',
+          'QUORUM_CONSENSUS_FAILED',
+          err && err.message ? err.message : `Quorum failed for shard ${group.baseShardId}`
+        );
+      }
+    }
+    return true;
   }
 
   async _executeDispatchedShard(shard, peer, tracker) {
@@ -1670,6 +2465,8 @@ class ComputeSea extends EventEmitter {
 
     const descriptor = this._peerRegistry.get(peer.nodeId);
     const execOptions = workload.options || {};
+    const localAbortController = new AbortController();
+    this._localActiveShards.set(shard.shardId, localAbortController);
 
     try {
       let resultOutput;
@@ -1683,6 +2480,7 @@ class ComputeSea extends EventEmitter {
         this.rotateSessionKeys();
       }
       this._dispatchedInEpoch += 1;
+      const dispatchEpoch = this.sessionEpoch;
 
       const useP2P = Boolean(
         this.p2pNode &&
@@ -1888,15 +2686,16 @@ class ComputeSea extends EventEmitter {
 
         if (descriptor && descriptor.executor) {
           // Custom executor with HKDF-SHA512 key validation & encrypted envelope
-          const coordSessKey = this.getSessionKey(peer.nodeId, peer.publicKey, this.sessionEpoch);
+          const coordSessKey = this.getSessionKey(peer.nodeId, peer.publicKey, dispatchEpoch);
           const aad = `${this.nodeId}:${shard.shardId}`;
-          const encryptedPacket = this.crypto.encryptShard(shard, coordSessKey, { epoch: this.sessionEpoch, aad });
+          const encryptedPacket = this.crypto.encryptShard(shard, coordSessKey, { epoch: dispatchEpoch, aad });
           const execOut = await descriptor.executor({
             shard,
             encryptedPacket,
             sessionKey: coordSessKey,
             aad,
-            peer
+            peer,
+            signal: localAbortController.signal
           });
           if (!isOwnAttempt()) return;
           resultOutput = execOut.output;
@@ -1908,12 +2707,12 @@ class ComputeSea extends EventEmitter {
         } else if (descriptor && descriptor.crypto) {
           const workerCrypto = descriptor.crypto;
           const workerSandbox = descriptor.sandbox || this.sandbox;
-          const coordSessKey = this._getPairwiseSessionKey(this.crypto, this.nodeId, peer.nodeId, workerCrypto.publicKey, this.sessionEpoch);
-          const workerSessKey = this._getPairwiseSessionKey(workerCrypto, peer.nodeId, this.nodeId, this.crypto.publicKey, this.sessionEpoch);
+          const coordSessKey = this._getPairwiseSessionKey(this.crypto, this.nodeId, peer.nodeId, workerCrypto.publicKey, dispatchEpoch);
+          const workerSessKey = this._getPairwiseSessionKey(workerCrypto, peer.nodeId, this.nodeId, this.crypto.publicKey, dispatchEpoch);
 
           const reqAad = `${this.nodeId}:${shard.shardId}`;
           const encryptedPacket = this.crypto.encryptShard(shard, coordSessKey, {
-            epoch: this.sessionEpoch,
+            epoch: dispatchEpoch,
             aad: reqAad
           });
           const decryptedShard = workerCrypto.decryptShard(encryptedPacket, workerSessKey, {
@@ -1922,7 +2721,10 @@ class ComputeSea extends EventEmitter {
             aad: reqAad
           });
 
-          const execRes = await this._runSandboxExecution(workerSandbox, decryptedShard, execOptions);
+          const execRes = await this._runSandboxExecution(workerSandbox, decryptedShard, {
+            ...execOptions,
+            signal: localAbortController.signal
+          });
           if (!isOwnAttempt()) return;
           const rawPoc = workerCrypto.signProofOfCompute(decryptedShard.shardId, execRes.output, workerSessKey);
 
@@ -1957,18 +2759,18 @@ class ComputeSea extends EventEmitter {
             });
           }
           // Still validates peer.publicKey on prime256v1 fail-closed!
-          this.getSessionKey(peer.nodeId, peer.publicKey, this.sessionEpoch);
+          this.getSessionKey(peer.nodeId, peer.publicKey, dispatchEpoch);
 
           if (!this._loopbackFallbackCrypto) {
             this._loopbackFallbackCrypto = new MeshCryptoEngine();
           }
           const lbCrypto = this._loopbackFallbackCrypto;
-          const coordSessKey = this._getPairwiseSessionKey(this.crypto, this.nodeId, lbCrypto.nodeId, lbCrypto.publicKey, this.sessionEpoch);
-          const lbSessKey = this._getPairwiseSessionKey(lbCrypto, lbCrypto.nodeId, this.nodeId, this.crypto.publicKey, this.sessionEpoch);
+          const coordSessKey = this._getPairwiseSessionKey(this.crypto, this.nodeId, lbCrypto.nodeId, lbCrypto.publicKey, dispatchEpoch);
+          const lbSessKey = this._getPairwiseSessionKey(lbCrypto, lbCrypto.nodeId, this.nodeId, this.crypto.publicKey, dispatchEpoch);
 
           const reqAad = `${this.nodeId}:${shard.shardId}`;
           const encryptedPacket = this.crypto.encryptShard(shard, coordSessKey, {
-            epoch: this.sessionEpoch,
+            epoch: dispatchEpoch,
             aad: reqAad
           });
           const decryptedShard = lbCrypto.decryptShard(encryptedPacket, lbSessKey, {
@@ -1977,7 +2779,10 @@ class ComputeSea extends EventEmitter {
             aad: reqAad
           });
 
-          const execRes = await this._runSandboxExecution(this.sandbox, decryptedShard, execOptions);
+          const execRes = await this._runSandboxExecution(this.sandbox, decryptedShard, {
+            ...execOptions,
+            signal: localAbortController.signal
+          });
           if (!isOwnAttempt()) return;
           resultOutput = execRes.output;
           executionTimeMs = execRes.executionTimeMs;
@@ -2004,53 +2809,31 @@ class ComputeSea extends EventEmitter {
         throw err;
       }
 
-      // Settle credits on ProofOfComputeLedger if attached
-      let settlement = null;
-      if (this.ledger) {
-        const execMs = typeof executionTimeMs === 'number' && Number.isFinite(executionTimeMs) && executionTimeMs > 0
-          ? executionTimeMs
-          : 1;
-        const inputSize = Array.isArray(shard.inputData) ? shard.inputData.length : 1;
-
-        try {
-          const settleParams = {
-            requesterId: workload.requesterId,
-            workerId: peer.nodeId,
-            shardId: shard.shardId,
-            resultData: resultOutput,
-            proofOfCompute,
-            executionMetrics: {
-              executionTimeMs: execMs,
-              inputSize
-            },
-            attestationNonce: `${workload.id}:${shard.index}:${shard.attempts || 1}`,
-            workerPublicKey,
-            inputData: shard.inputData
-          };
-          if (pocSecret && pocSecret !== workerPublicKey) {
-            settleParams.hmacSecret = pocSecret;
-          }
-          settlement = this.ledger.verifyAndSettle(settleParams);
-        } catch (ledgerErr) {
-          if (ledgerErr && !ledgerErr.code) {
-            ledgerErr.code = 'LEDGER_SETTLEMENT_FAILED';
-          }
-          if (ledgerErr && typeof ledgerErr === 'object') {
-            ledgerErr.recoverable = false;
-          }
-          throw ledgerErr;
-        }
-
-        if (!settlement || settlement.settled !== true) {
-          const detail = settlement && (settlement.error || settlement.reason) ? `: ${settlement.error || settlement.reason}` : '';
-          const err = new Error(`Ledger settlement rejected for shard ${shard.shardId}${detail}`);
-          err.code = (settlement && settlement.reason) || 'LEDGER_SETTLEMENT_FAILED';
-          err.recoverable = false;
-          throw err;
-        }
-        workload.settlements.push({ shardId: shard.shardId, workerId: peer.nodeId, ...settlement });
-        workload.totalCost += typeof settlement.cost === 'number' ? settlement.cost : 0;
+      if (workload.verifyMode === 'quorum' && shard.baseShardId) {
+        this._handleQuorumReplicaSuccess(workload, shard, peer, {
+          output: resultOutput,
+          executionTimeMs,
+          proofOfCompute,
+          workerPublicKey,
+          pocSecret
+        });
+        return;
       }
+
+      // Settle credits on ProofOfComputeLedger if attached
+      const settlement = this._settleShardOnLedger(
+        workload,
+        shard.shardId,
+        peer.nodeId,
+        workerPublicKey,
+        shard.inputData,
+        resultOutput,
+        executionTimeMs,
+        proofOfCompute,
+        pocSecret,
+        shard.index,
+        shard.attempts
+      );
 
       const shardRecord = {
         shardId: shard.shardId,
@@ -2067,29 +2850,13 @@ class ComputeSea extends EventEmitter {
       this._shardTrackers.delete(shard.shardId);
       this.router.completeShard(shard.shardId);
 
-      if (workload.results.size === workload.partitions.length && !workload.settled) {
-        const collected = Array.from(workload.results.values());
-        const orderedShards = collected.slice().sort((a, b) => a.index - b.index);
-        const aggregatedOutput = this.router.aggregateResults(collected, workload.partitions.length);
-
-        workload.resolve({
-          status: 'COMPLETED',
-          workloadId: workload.id,
-          output: aggregatedOutput,
-          shardCount: workload.partitions.length,
-          shards: orderedShards,
-          proofs: orderedShards.map((s) => ({
-            shardId: s.shardId,
-            workerId: s.workerId,
-            proofOfCompute: s.proofOfCompute
-          })),
-          settlements: workload.settlements,
-          totalCost: workload.totalCost,
-          durationMs: Number((performance.now() - workload.startTime).toFixed(2))
-        });
-      }
+      this._tryFinalizeWorkload(workload);
     } catch (err) {
       if (!isOwnAttempt()) {
+        return;
+      }
+
+      if (err && err.code === 'ERR_SHARD_CANCELLED') {
         return;
       }
 
@@ -2100,14 +2867,27 @@ class ComputeSea extends EventEmitter {
         if (outcome && outcome.failed && outcome.failed.length > 0) {
           const myFail = outcome.failed.find((f) => f.shard && f.shard.shardId === shard.shardId);
           if (myFail) {
-            this._failWorkload(workload, 'FAILED', myFail.reason || 'MAX_RETRIES_EXCEEDED', err.message);
+            if (workload.verifyMode === 'quorum' && shard.baseShardId) {
+              this._handleQuorumReplicaFailure(workload, shard, err);
+            } else {
+              this._failWorkload(workload, 'FAILED', myFail.reason || 'MAX_RETRIES_EXCEEDED', err.message);
+            }
           }
         }
         return;
       }
 
+      if (workload.verifyMode === 'quorum' && shard.baseShardId) {
+        this._handleQuorumReplicaFailure(workload, shard, err);
+        return;
+      }
+
       const reason = (err && err.code) ? err.code : 'SHARD_EXECUTION_FAILED';
       this._failWorkload(workload, 'FAILED', reason, err && err.message ? err.message : String(err));
+    } finally {
+      if (this._localActiveShards.get(shard.shardId) === localAbortController) {
+        this._localActiveShards.delete(shard.shardId);
+      }
     }
   }
 
@@ -2146,7 +2926,10 @@ class ComputeSea extends EventEmitter {
 
     if (this.ledger && typeof this.ledger.releaseEscrow === 'function') {
       for (const shardId of workload.shardIds) {
-        if (!workload.results.has(shardId)) {
+        const alreadySettled = workload.settledShardIds
+          ? workload.settledShardIds.has(shardId)
+          : workload.results.has(shardId);
+        if (!alreadySettled) {
           try {
             this.ledger.releaseEscrow(workload.requesterId, undefined, shardId);
           } catch {}
@@ -2197,6 +2980,395 @@ class ComputeSea extends EventEmitter {
     if (!workload || workload.settled) return false;
     this._failWorkload(workload, 'CANCELLED', reason, `Workload ${workloadId} cancelled (${reason})`);
     return true;
+  }
+
+  /**
+   * Executes a multi-stage Directed Acyclic Graph (DAG) workload across peers.
+   * Performs fail-closed topology validation (missing deps, cycle detection, max depth),
+   * AST/WASM pre-validation, scoreStagePlacement() peer selection, JS/WASM stage execution,
+   * and optional AST-validated string or trusted callback reduceFn.
+   * @param {{ stages: Array<object>, reduceFn?: string|Function, maxDepth?: number }} dagSpec
+   * @param {object} [options]
+   * @returns {Promise<object>}
+   */
+  async submitDAG(dagSpec, options = {}) {
+    if (this._closed || this._closing) {
+      return {
+        status: 'REJECTED',
+        reason: 'COMPUTE_SEA_CLOSED',
+        error: 'ComputeSea instance is closed',
+        workloadId: null
+      };
+    }
+    if (this._paused) {
+      return {
+        status: 'REJECTED',
+        reason: 'COMPUTE_SEA_PAUSED',
+        error: 'ComputeSea node is paused',
+        workloadId: null
+      };
+    }
+
+    if (!dagSpec || typeof dagSpec !== 'object' || Array.isArray(dagSpec)) {
+      throw new TypeError('Invalid dagSpec: must be a non-null object');
+    }
+    const rawStages = Array.isArray(dagSpec.stages) ? dagSpec.stages : null;
+    if (!rawStages || rawStages.length === 0) {
+      throw new TypeError('Invalid dagSpec: stages must be a non-empty Array');
+    }
+    const maxStages = options.maxStages !== undefined ? options.maxStages : 256;
+    if (rawStages.length > maxStages) {
+      throw new RangeError(`DAG exceeds maximum stage count (${maxStages})`);
+    }
+
+    const maxDepth = options.maxDepth !== undefined
+      ? options.maxDepth
+      : (dagSpec.maxDepth !== undefined ? dagSpec.maxDepth : 32);
+    if (!Number.isSafeInteger(maxDepth) || maxDepth < 1) {
+      throw new RangeError('Invalid maxDepth: must be a positive safe integer');
+    }
+
+    const workloadId = crypto.randomUUID();
+    const startTime = performance.now();
+    const stageMap = new Map();
+
+    // 1. Validate each stage definition fail-closed
+    for (const st of rawStages) {
+      if (!st || typeof st !== 'object' || typeof st.id !== 'string' || !st.id.trim()) {
+        throw new TypeError('Invalid DAG stage: each stage must have a non-empty string id');
+      }
+      if (stageMap.has(st.id)) {
+        return {
+          status: 'REJECTED',
+          reason: 'DAG_DUPLICATE_STAGE_ID',
+          error: `Duplicate DAG stage id "${st.id}"`,
+          workloadId
+        };
+      }
+      const deps = Array.isArray(st.dependsOn) ? st.dependsOn.slice() : [];
+      for (const d of deps) {
+        if (typeof d !== 'string' || !d.trim()) {
+          throw new TypeError(`Invalid dependency in stage "${st.id}"`);
+        }
+      }
+
+      const hasJs = typeof st.taskCode === 'string' && st.taskCode.trim().length > 0;
+      const hasWasm = Boolean(st.wasmBinary);
+      if (!hasJs && !hasWasm) {
+        return {
+          status: 'REJECTED',
+          reason: 'DAG_INVALID_STAGE',
+          error: `Stage "${st.id}" must specify either taskCode or wasmBinary`,
+          workloadId
+        };
+      }
+
+      if (hasJs && typeof this.sandbox.validateTaskCode === 'function') {
+        const validation = this.sandbox.validateTaskCode(st.taskCode);
+        if (!validation || validation.valid !== true) {
+          return {
+            status: 'REJECTED',
+            reason: 'SANDBOX_VALIDATION_FAILED',
+            error: `Stage "${st.id}" failed AST validation: ${(validation && validation.error) || 'INVALID'}`,
+            workloadId
+          };
+        }
+      }
+
+      if (hasWasm) {
+        const wasmMod = tryRequireOptional('./wasm');
+        if (!wasmMod || typeof wasmMod.WasmEngine !== 'function') {
+          return {
+            status: 'REJECTED',
+            reason: 'WASM_UNAVAILABLE',
+            error: `Stage "${st.id}" requires WasmEngine`,
+            workloadId
+          };
+        }
+        if (typeof wasmMod.isValidWasmHeader === 'function' && !wasmMod.isValidWasmHeader(st.wasmBinary)) {
+          return {
+            status: 'REJECTED',
+            reason: 'INVALID_WASM_BINARY',
+            error: `Stage "${st.id}" has invalid WebAssembly binary header`,
+            workloadId
+          };
+        }
+      }
+
+      stageMap.set(st.id, { ...st, dependsOn: deps });
+    }
+
+    // 2. Validate dependencies exist and run Kahn's topological sort for cycle + depth check
+    const inDegree = new Map();
+    const dependents = new Map();
+    for (const [id, st] of stageMap.entries()) {
+      inDegree.set(id, st.dependsOn.length);
+      dependents.set(id, []);
+    }
+    for (const [id, st] of stageMap.entries()) {
+      for (const depId of st.dependsOn) {
+        if (!stageMap.has(depId)) {
+          return {
+            status: 'REJECTED',
+            reason: 'DAG_MISSING_DEPENDENCY',
+            error: `Stage "${id}" depends on unknown stage "${depId}"`,
+            workloadId
+          };
+        }
+        dependents.get(depId).push(id);
+      }
+    }
+
+    const depthByStage = new Map();
+    const queue = [];
+    for (const [id, deg] of inDegree.entries()) {
+      if (deg === 0) {
+        depthByStage.set(id, 1);
+        queue.push(id);
+      }
+    }
+
+    const topoOrder = [];
+    const levels = [];
+    let currentFrontier = queue.slice();
+    while (currentFrontier.length > 0) {
+      levels.push(currentFrontier);
+      const nextFrontier = [];
+      for (const id of currentFrontier) {
+        topoOrder.push(id);
+        const curDepth = depthByStage.get(id) || 1;
+        if (curDepth > maxDepth) {
+          return {
+            status: 'REJECTED',
+            reason: 'DAG_MAX_DEPTH_EXCEEDED',
+            error: `DAG depth (${curDepth}) exceeds maxDepth (${maxDepth}) at stage "${id}"`,
+            workloadId
+          };
+        }
+        for (const childId of dependents.get(id)) {
+          const nextDepth = Math.max(depthByStage.get(childId) || 1, curDepth + 1);
+          depthByStage.set(childId, nextDepth);
+          const rem = inDegree.get(childId) - 1;
+          inDegree.set(childId, rem);
+          if (rem === 0) {
+            nextFrontier.push(childId);
+          }
+        }
+      }
+      currentFrontier = nextFrontier;
+    }
+
+    if (topoOrder.length !== stageMap.size) {
+      return {
+        status: 'REJECTED',
+        reason: 'DAG_CYCLE_DETECTED',
+        error: 'DAG topology contains a cycle (fail-closed rejection)',
+        workloadId
+      };
+    }
+
+    // 3. Validate reduceFn upfront
+    const reduceFn = dagSpec.reduceFn !== undefined ? dagSpec.reduceFn : options.reduceFn;
+    if (reduceFn !== undefined && reduceFn !== null) {
+      if (typeof reduceFn === 'string') {
+        if (typeof this.sandbox.validateTaskCode === 'function') {
+          const val = this.sandbox.validateTaskCode(reduceFn);
+          if (!val || val.valid !== true) {
+            return {
+              status: 'REJECTED',
+              reason: 'SANDBOX_VALIDATION_FAILED',
+              error: `reduceFn failed AST validation: ${(val && val.error) || 'INVALID'}`,
+              workloadId
+            };
+          }
+        }
+      } else if (typeof reduceFn === 'function') {
+        if (options.allowTrustedCallbacks === false) {
+          return {
+            status: 'REJECTED',
+            reason: 'UNTRUSTED_REDUCE_CALLBACK',
+            error: 'Trusted reduceFn callbacks are disabled (allowTrustedCallbacks: false)',
+            workloadId
+          };
+        }
+      } else {
+        throw new TypeError('Invalid reduceFn: must be a JS taskCode string or trusted function');
+      }
+    }
+
+    // 4. Execute topological levels concurrently
+    const stageOutputs = new Map();
+    const stageResults = {};
+    let totalCost = 0;
+
+    for (const levelIds of levels) {
+      const levelExecs = levelIds.map(async (stageId) => {
+        const stage = stageMap.get(stageId);
+        let stageInput;
+        if (stage.dependsOn.length === 0) {
+          stageInput = stage.inputData !== undefined ? stage.inputData : (options.inputData !== undefined ? options.inputData : []);
+        } else if (stage.dependsOn.length === 1 && stage.mergeInputs !== true && stage.inputData === undefined) {
+          stageInput = stageOutputs.get(stage.dependsOn[0]);
+        } else {
+          const depObj = {};
+          for (const depId of stage.dependsOn) {
+            depObj[depId] = stageOutputs.get(depId);
+          }
+          stageInput = stage.inputData !== undefined ? { inputData: stage.inputData, deps: depObj } : depObj;
+        }
+
+        // Select optimal peer via scoreStagePlacement(stage, peer)
+        this._refreshLocalWorkerTelemetry();
+        let bestPeerId = null;
+        let bestScore = -Infinity;
+        if (typeof this.router.scoreStagePlacement === 'function') {
+          for (const peer of this.router.peerTable.values()) {
+            const sc = this.router.scoreStagePlacement({ ...stage, inputData: stageInput }, peer);
+            if (sc > bestScore) {
+              bestScore = sc;
+              bestPeerId = peer.nodeId;
+            }
+          }
+        }
+
+        let res;
+        if (stage.wasmBinary) {
+          const WasmEngineClass = tryRequireOptional('./wasm', 'WasmEngine');
+          const wasmEngine = new WasmEngineClass({
+            maxExecutionMs: stage.timeoutMs || options.shardTimeoutMs || this.defaultShardTimeoutMs
+          });
+          if (this.router.peerTable.size === 0 && (options.failClosed ?? this.failClosed)) {
+            res = {
+              status: 'REJECTED',
+              reason: 'FAIL_CLOSED_NO_NODES',
+              error: 'Fail-closed: no compute nodes available for WASM DAG stage'
+            };
+          } else {
+            try {
+              const wasmShardId = crypto.createHash('sha256').update(`${workloadId}:${stage.id}`).digest('hex');
+              const wasmOut = await wasmEngine.executeIsolatedWasmAsync({
+                shardId: wasmShardId,
+                wasmBinary: stage.wasmBinary,
+                exportName: stage.exportName || 'main',
+                args: Array.isArray(stage.args) ? stage.args : (Array.isArray(stageInput) ? stageInput : []),
+                inputData: stageInput,
+                mode: stage.mode || (stage.runtime === 'wasi' ? 'wasi-preview1' : 'raw'),
+                timeoutMs: stage.timeoutMs || options.shardTimeoutMs || this.defaultShardTimeoutMs
+              });
+              res = {
+                status: 'COMPLETED',
+                output: wasmOut.output,
+                totalCost: 0,
+                shards: [{ shardId: wasmShardId, index: 0, output: wasmOut.output, executionTimeMs: wasmOut.executionTimeMs, workerId: bestPeerId || this.nodeId }]
+              };
+            } catch (wasmErr) {
+              res = {
+                status: 'FAILED',
+                reason: wasmErr && wasmErr.code ? wasmErr.code : 'WASM_EXECUTION_FAILED',
+                error: wasmErr && wasmErr.message ? wasmErr.message : String(wasmErr)
+              };
+            } finally {
+              if (typeof wasmEngine.terminateAllWorkers === 'function') {
+                await wasmEngine.terminateAllWorkers().catch(() => {});
+              }
+            }
+          }
+        } else if (stage.partition === true && Array.isArray(stageInput)) {
+          res = await this.submitWorkload(stage.taskCode, stageInput, {
+            ...options,
+            chunkSize: stage.chunkSize !== undefined ? stage.chunkSize : options.chunkSize,
+            ...(stage.timeoutMs !== undefined ? { shardTimeoutMs: stage.timeoutMs } : {})
+          });
+        } else {
+          const directShardId = crypto.createHash('sha256').update(`${workloadId}:dag:${stage.id}`).digest('hex');
+          const directShard = {
+            shardId: directShardId,
+            index: 0,
+            taskCode: stage.taskCode,
+            inputData: stageInput,
+            ...(bestPeerId ? { preferredPeerId: bestPeerId } : {})
+          };
+          res = await this.submitWorkload(stage.taskCode, [stageInput], {
+            ...options,
+            _directShard: directShard,
+            _directOutput: true,
+            ...(stage.timeoutMs !== undefined ? { shardTimeoutMs: stage.timeoutMs } : {})
+          });
+        }
+
+        if (!res || res.status !== 'COMPLETED') {
+          return { ok: false, stageId, res };
+        }
+
+        stageOutputs.set(stageId, res.output);
+        stageResults[stageId] = {
+          stageId,
+          status: 'COMPLETED',
+          output: res.output,
+          totalCost: res.totalCost || 0,
+          shards: res.shards || []
+        };
+        totalCost += res.totalCost || 0;
+
+        if (options.checkpointStages !== false && this.router && this.router.checkpoints && typeof this.router.checkpoints.saveCheckpoint === 'function') {
+          try {
+            this.router.checkpoints.saveCheckpoint(stageId, res.output, { workloadId, stageId });
+          } catch {}
+        }
+
+        return { ok: true, stageId };
+      });
+
+      const outcomes = await Promise.all(levelExecs);
+      const failedStage = outcomes.find((o) => !o.ok);
+      if (failedStage) {
+        const failRes = failedStage.res || {};
+        const out = {
+          status: failRes.status || 'FAILED',
+          reason: failRes.reason || 'DAG_STAGE_FAILED',
+          error: failRes.error || `DAG stage "${failedStage.stageId}" failed`,
+          failedStageId: failedStage.stageId,
+          workloadId,
+          stageResults,
+          totalCost,
+          durationMs: Number((performance.now() - startTime).toFixed(2))
+        };
+        if (options.throwOnError) throw Object.assign(new Error(out.error), { reason: out.reason, status: out.status });
+        return out;
+      }
+    }
+
+    // 5. Reduce / terminal output
+    const stagesObj = {};
+    for (const [k, v] of stageOutputs.entries()) {
+      stagesObj[k] = v;
+    }
+
+    let finalOutput;
+    if (typeof reduceFn === 'string') {
+      const redRes = await this._runSandboxExecution(this.sandbox, {
+        shardId: `dag-reduce-${workloadId}`,
+        taskCode: reduceFn,
+        inputData: stagesObj
+      }, options);
+      finalOutput = redRes.output;
+    } else if (typeof reduceFn === 'function') {
+      finalOutput = await reduceFn(stagesObj, { stageResults, workloadId });
+    } else {
+      const leafIds = Array.from(stageMap.keys()).filter((id) => dependents.get(id).length === 0);
+      finalOutput = leafIds.length === 1 ? stageOutputs.get(leafIds[0]) : stagesObj;
+    }
+
+    return {
+      status: 'COMPLETED',
+      workloadId,
+      output: finalOutput,
+      stages: stagesObj,
+      stageResults,
+      topoOrder,
+      totalCost,
+      durationMs: Number((performance.now() - startTime).toFixed(2))
+    };
   }
 
   _registerSignalHandlers() {
@@ -2295,12 +3467,36 @@ class ComputeSea extends EventEmitter {
     }
     this._pendingP2PShards.clear();
 
+    if (this.persistLedger && this.ledger && this.ledgerFile) {
+      try {
+        this.saveLedger(this.ledgerFile);
+      } catch {}
+    }
+
+    if (this._lanDiscovery && typeof this._lanDiscovery.stop === 'function') {
+      try { await this._lanDiscovery.stop(); } catch {}
+      this._lanDiscovery = null;
+    }
+    if (this._capabilityGossip) {
+      try {
+        if (typeof this._capabilityGossip.close === 'function') this._capabilityGossip.close();
+        else if (typeof this._capabilityGossip.stop === 'function') this._capabilityGossip.stop();
+      } catch {}
+      this._capabilityGossip = null;
+    }
+
+    if (this.router && typeof this.router.close === 'function') {
+      try { this.router.close(); } catch {}
+    }
     this.router.removeListener('shardDispatched', this._onShardDispatched);
     this.router.removeListener('shardFailed', this._onShardFailed);
     this.router.removeListener('shardExpired', this._onShardExpired);
 
     const closePromises = [];
     for (const worker of this._localWorkers.values()) {
+      if (worker.router && typeof worker.router.close === 'function') {
+        try { worker.router.close(); } catch {}
+      }
       if (worker.p2pNode && typeof worker.p2pNode.close === 'function') {
         closePromises.push(worker.p2pNode.close());
       }
@@ -2325,7 +3521,7 @@ const OpenSideProtocol = ComputeSea;
  * Backward-compatible synchronous v0.4.2 baseline protocol simulation.
  */
 function runProtocolSimulation() {
-  console.log('🌐 OPEN-SIDE v0.4.2 — DECENTRALIZED STANDBY COMPUTE GRID');
+  console.log(`🌐 OPEN-SIDE v${ComputeSea.getCapabilities().version} — SINGLE COMPUTE SEA PROTOCOL`);
   const coordinator = new MeshCryptoEngine();
   const workerNode = new MeshCryptoEngine();
   const sandbox = new StandbySandbox();
@@ -2456,19 +3652,22 @@ async function runFullSeaSimulation(options = {}) {
   }
 }
 
-if (require.main === module) {
-  runProtocolSimulation();
-  runFullSeaSimulation().catch((err) => {
-    console.error('[SEA] Simulation error:', err);
-    process.exitCode = 1;
-  });
-}
-
 const { OpenSideGateway } = require('./gateway');
+const { OpenSideMcpServer } = require('./mcp');
 const { OpenSideUI } = require('./ui');
 const { CheckpointManager } = require('./checkpoint');
 const { KademliaDHT, RoutingTable, KBucket, xorDistance } = require('./dht');
-const { WasmEngine, isValidWasmHeader, createMinimalAddWasm } = require('./wasm');
+const { WasmEngine, isWasiAvailable, isValidWasmHeader, createMinimalAddWasm } = require('./wasm');
+const { CapabilityGossip } = require('./gossip');
+const { createIceLiteDescription, WebRtcDataChannelStream, BrowserWasmWorker, listenWebRtcBridge } = require('./transport/webrtc');
+const { isQuicAvailable, createQuicDuplex, openQuicDuplex } = require('./transport/quic');
+const { LanDiscovery, BandwidthLimitError, P2PNode } = require('./node');
+const {
+  BlindedRelayServer,
+  BlindedRelayClient,
+  RelayTunnelStream,
+  verifyRelayReceipt
+} = require('./transport/relay');
 const configModule = require('./config');
 const inviteModule = tryRequireOptional('./transport/invite');
 const {
@@ -2496,6 +3695,7 @@ module.exports = {
   ComputeSea,
   OpenSideProtocol,
   OpenSideGateway,
+  OpenSideMcpServer,
   OpenSideUI,
   CheckpointManager,
   KademliaDHT,
@@ -2503,14 +3703,37 @@ module.exports = {
   KBucket,
   xorDistance,
   WasmEngine,
+  isWasiAvailable,
   isValidWasmHeader,
   createMinimalAddWasm,
+  CapabilityGossip,
+  createIceLiteDescription,
+  WebRtcDataChannelStream,
+  BrowserWasmWorker,
+  listenWebRtcBridge,
+  isQuicAvailable,
+  createQuicDuplex,
+  openQuicDuplex,
+  LanDiscovery,
+  BandwidthLimitError,
+  P2PNode,
+  BlindedRelayServer,
+  BlindedRelayClient,
+  RelayTunnelStream,
+  verifyRelayReceipt,
   PRIVACY_PRESETS,
   getPrivacyPreset: configModule.getPrivacyPreset,
   loadConfig: configModule.loadConfig,
   saveConfig: configModule.saveConfig,
   resolveStatePaths: configModule.resolveStatePaths,
-  ...(inviteModule || {}),
+  ...(inviteModule ? {
+    createInviteUri: inviteModule.createInviteUri,
+    parseInviteUri: inviteModule.parseInviteUri,
+    verifyInviteUri: inviteModule.verifyInviteUri,
+    createMeshDescriptor: inviteModule.createMeshDescriptor,
+    verifyMeshDescriptor: inviteModule.verifyMeshDescriptor,
+    renderInviteSvgCard: inviteModule.renderInviteSvgCard
+  } : {}),
   WebSocketConnection,
   WebSocketServer,
   WebSocketClient,
@@ -2530,3 +3753,11 @@ module.exports = {
   runProtocolSimulation,
   runFullSeaSimulation
 };
+
+if (require.main === module) {
+  runProtocolSimulation();
+  runFullSeaSimulation().catch((err) => {
+    console.error('[SEA] Simulation error:', err);
+    process.exitCode = 1;
+  });
+}

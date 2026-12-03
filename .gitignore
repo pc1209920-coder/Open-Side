@@ -7,7 +7,10 @@ open_side_project_context.md
 *.log
 *.pid
 *.sock
+*.osmesh
+*.tgz
 .openside/
+ledger.json
 
 # OS & editor artifacts
 .DS_Store

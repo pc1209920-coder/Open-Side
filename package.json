@@ -1,7 +1,7 @@
 {
   "name": "open-side-protocol",
-  "version": "1.0.0",
-  "description": "Hardware-agnostic, zero-dependency decentralized P2P standby compute grid (Single Compute Sea protocol) with local Web Control Center, Privacy Shield presets, and openside:// invite links.",
+  "version": "1.1.0",
+  "description": "Hardware-agnostic, zero-dependency decentralized P2P standby compute grid (Single Compute Sea SCS-001/SCS-002) with local Web Control Center, Privacy Shield presets, blinded relay, DAG scheduler, WASI Preview 1, MCP server, and openside:// invite links.",
   "main": "src/index.js",
   "types": "types/index.d.ts",
   "bin": {
@@ -13,11 +13,16 @@
       "types": "./types/index.d.ts",
       "default": "./src/index.js"
     },
+    "./browser": {
+      "types": "./types/webrtc-browser.d.mts",
+      "default": "./src/transport/webrtc-browser.mjs"
+    },
     "./package.json": "./package.json"
   },
   "files": [
     "src",
     "bin",
+    "scripts/verify-release.js",
     "types",
     "docs",
     "README.md",
@@ -34,7 +39,7 @@
     "cli": "node bin/open-side.js",
     "daemon": "node src/daemon.js",
     "gateway": "node -e \"const { OpenSideGateway } = require('./src/index'); new OpenSideGateway().start();\"",
-    "check": "node -e \"const { execFileSync } = require('child_process'), fs = require('fs'), path = require('path'); function check(dir) { for (const f of fs.readdirSync(dir, { withFileTypes: true })) { const p = path.join(dir, f.name); if (f.isDirectory()) check(p); else if (f.name.endsWith('.js')) execFileSync(process.execPath, ['--check', p]); } } check('src'); check('bin'); console.log('Syntax check passed across all src and bin modules.');\"",
+    "check": "node -e \"const { execFileSync } = require('node:child_process'), fs = require('node:fs'), path = require('node:path'); function check(dir) { for (const f of fs.readdirSync(dir, { withFileTypes: true })) { const p = path.join(dir, f.name); if (f.isDirectory()) check(p); else if (f.name.endsWith('.js') || f.name.endsWith('.mjs')) execFileSync(process.execPath, ['--check', p]); } } for (const dir of ['src', 'bin', 'scripts']) check(dir); console.log('Syntax check passed across all src, bin, and scripts modules.');\"",
     "verify:deps": "node -e \"const pkg = require('./package.json'); if (Object.keys(pkg.dependencies || {}).length || Object.keys(pkg.devDependencies || {}).length) process.exit(1); console.log('Zero dependencies verified.');\"",
     "test": "node --test",
     "test:ci": "node --test --test-concurrency=1",
@@ -62,10 +67,18 @@
     "kademlia-dht",
     "webassembly",
     "wasm",
-    "ai-gateway"
+    "wasi",
+    "mcp",
+    "ai-gateway",
+    "dag-scheduling",
+    "blinded-relay",
+    "privacy-shield",
+    "quorum-consensus"
   ],
   "author": "Pratyush Chaudhary (pc1209920-coder)",
   "license": "MIT",
+  "dependencies": {},
+  "devDependencies": {},
   "engines": {
     "node": ">=18.0.0"
   }

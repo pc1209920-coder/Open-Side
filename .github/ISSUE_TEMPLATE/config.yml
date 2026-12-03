@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security Vulnerability Report
+    url: https://github.com/pc1209920-coder/Open-Side/security/advisories/new
+    about: Please report cryptographic, sandbox escape, or local control-plane vulnerabilities privately via Security Advisories (see SECURITY.md).
+  - name: SCS-002 Protocol Specification
+    url: https://github.com/pc1209920-coder/Open-Side/blob/main/docs/specs/SCS-002-protocol.md
+    about: Review the Single Compute Sea (SCS-002) specification before proposing wire or API changes.

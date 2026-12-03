@@ -1261,7 +1261,11 @@ describe('Milestone 6 (F32): Unified Single Compute Sea E2E & Decision-Taking', 
       const startEpoch = sea.sessionEpoch;
 
       const res = await sea.submitWorkload('return data.map(n => (n * 3) + 7);', dataset, { chunkSize: 2 });
-      assert.strictEqual(res.status, 'COMPLETED');
+      assert.strictEqual(
+        res.status,
+        'COMPLETED',
+        `Expected COMPLETED, got ${res.status} (${res.reason || 'NO_REASON'}: ${res.error || ''})`
+      );
       assert.strictEqual(res.shardCount, 10);
       assert.deepStrictEqual(res.output, expected);
       assert.ok(sea.sessionEpoch > startEpoch, 'rotateAfterShards must advance HKDF session epoch');
@@ -1283,8 +1287,20 @@ describe('Milestone 6 (F32): Unified Single Compute Sea E2E & Decision-Taking', 
         let verified = false;
         let matchingSecret = null;
         if (shard.workerId === barePeer.nodeId) {
-          verified = sea.crypto.verifyProofOfCompute(shard.shardId, shard.output, shard.proofOfCompute, key);
-          matchingSecret = key;
+          assert.strictEqual(
+            sea.crypto.verifyProofOfCompute(shard.shardId, shard.output, shard.proofOfCompute, key),
+            false
+          );
+          const lb = sea._loopbackFallbackCrypto;
+          assert.ok(lb, 'bare peer loopback should use internal isolated loopback crypto');
+          for (let e = startEpoch; e <= sea.sessionEpoch; e++) {
+            const candidateKey = sea._getPairwiseSessionKey(sea.crypto, sea.nodeId, lb.nodeId, lb.publicKey, e);
+            if (sea.crypto.verifyProofOfCompute(shard.shardId, shard.output, shard.proofOfCompute, candidateKey)) {
+              verified = true;
+              matchingSecret = candidateKey;
+              break;
+            }
+          }
         } else {
           for (let e = startEpoch; e <= sea.sessionEpoch; e++) {
             const candidateKey = sea.getSessionKey(shard.workerId, key, e);

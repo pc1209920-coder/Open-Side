@@ -209,7 +209,27 @@ const AUDIT_BODY_KEYS = [
   'attestationNonce',
   'prevHash'
 ];
+const TRANSFER_AUDIT_BODY_KEYS = [
+  'index',
+  'timestamp',
+  'type',
+  'fromId',
+  'toId',
+  'referenceId',
+  'amount',
+  'fromBalance',
+  'toBalance',
+  'metaHash',
+  'nonce',
+  'prevHash'
+];
+const AUDIT_BODY_KEYS_BY_TYPE = Object.freeze({
+  SETTLEMENT: AUDIT_BODY_KEYS,
+  TRANSFER: TRANSFER_AUDIT_BODY_KEYS,
+  RELAY_SETTLEMENT: TRANSFER_AUDIT_BODY_KEYS
+});
 const AUDIT_ENTRY_KEY_SET = new Set([...AUDIT_BODY_KEYS, 'hash']);
+const TRANSFER_AUDIT_ENTRY_KEY_SET = new Set([...TRANSFER_AUDIT_BODY_KEYS, 'hash']);
 
 /**
  * Computes the canonical SHA-256 digest of an audit entry regardless of property insertion order.
@@ -217,10 +237,13 @@ const AUDIT_ENTRY_KEY_SET = new Set([...AUDIT_BODY_KEYS, 'hash']);
  * @returns {string}
  */
 function computeAuditEntryHash(entry) {
+  const bodyKeys = (entry && AUDIT_BODY_KEYS_BY_TYPE[entry.type]) || AUDIT_BODY_KEYS;
   const canonicalPayload = {};
-  for (const key of AUDIT_BODY_KEYS) {
+  for (const key of bodyKeys) {
     if (key === 'attestationNonce') {
       canonicalPayload[key] = entry.attestationNonce !== undefined ? entry.attestationNonce : null;
+    } else if (key === 'nonce') {
+      canonicalPayload[key] = entry.nonce !== undefined ? entry.nonce : null;
     } else {
       canonicalPayload[key] = entry[key];
     }
@@ -1700,7 +1723,220 @@ class ProofOfComputeLedger extends EventEmitter {
   }
 
   /**
+   * Atomically transfers micro-credits between accounts using BigInt arithmetic
+   * and appends a hash-chained 'TRANSFER' or 'RELAY_SETTLEMENT' audit entry.
+   * @param {string} fromId
+   * @param {string} toId
+   * @param {number} amount
+   * @param {object} [meta]
+   * @returns {object}
+   */
+  transfer(fromId, toId, amount, meta = {}) {
+    this._assertNotCorrupted();
+    this._assertValidNodeId(fromId, 'fromId');
+    this._assertValidNodeId(toId, 'toId');
+
+    if (meta !== undefined && meta !== null && (typeof meta !== 'object' || Array.isArray(meta))) {
+      throw new TypeError('Invalid transfer meta: must be a plain object');
+    }
+    const metaObj = meta && typeof meta === 'object' ? meta : {};
+
+    const entryType = metaObj.type !== undefined ? metaObj.type : 'TRANSFER';
+    if (entryType !== 'TRANSFER' && entryType !== 'RELAY_SETTLEMENT') {
+      throw new TypeError(`Invalid transfer type: expected 'TRANSFER' or 'RELAY_SETTLEMENT', got ${String(entryType)}`);
+    }
+
+    const allowSelf = metaObj.allowSelfTransfer !== undefined
+      ? Boolean(metaObj.allowSelfTransfer)
+      : this.allowSelfSettle;
+    if (!allowSelf && fromId === toId) {
+      throw new Error(`Self-transfer rejected: fromId and toId cannot match (${fromId})`);
+    }
+
+    const amountMicro = toMicroCredits(amount, 'amount');
+
+    // Optional signed relay settlement receipt verification
+    if (metaObj.receipt !== undefined && metaObj.receipt !== null) {
+      if (typeof metaObj.receipt !== 'object' || Array.isArray(metaObj.receipt)) {
+        throw new TypeError('Invalid transfer meta.receipt: must be an object');
+      }
+      const rcpt = metaObj.receipt;
+      if (rcpt.signature !== undefined || metaObj.verifyReceipt === true) {
+        if (typeof rcpt.signature !== 'string' || !/^[0-9a-fA-F]{128}$/.test(rcpt.signature)) {
+          throw new Error('Relay settlement receipt verification failed: missing or malformed signature');
+        }
+        const signerKey = metaObj.relayPublicKey || rcpt.relayPublicKey;
+        if (!signerKey) {
+          throw new Error('Relay settlement receipt verification failed: missing relayPublicKey');
+        }
+        const pubObj = parseEd25519KeyObject(signerKey);
+        const receiptBody = {
+          receiptId: rcpt.receiptId,
+          relayId: rcpt.relayId,
+          relayPublicKey: rcpt.relayPublicKey,
+          relayTokenHash: rcpt.relayTokenHash,
+          payerId: rcpt.payerId || null,
+          workerId: rcpt.workerId || null,
+          streamId: rcpt.streamId !== undefined ? rcpt.streamId : null,
+          bytesFromRequester: rcpt.bytesFromRequester,
+          bytesFromWorker: rcpt.bytesFromWorker,
+          bytesRelayed: rcpt.bytesRelayed,
+          cost: rcpt.cost,
+          timestamp: rcpt.timestamp
+        };
+        const payloadBytes = Buffer.from(`open-side:v2:relay-receipt:${canonicalJson(receiptBody)}`, 'utf8');
+        if (!crypto.verify(null, payloadBytes, pubObj, Buffer.from(rcpt.signature, 'hex'))) {
+          throw new Error('Relay settlement receipt verification failed: invalid Ed25519 signature');
+        }
+      }
+      if (rcpt.cost !== undefined && toMicroCredits(rcpt.cost, 'receipt.cost') !== amountMicro) {
+        throw new RangeError('Relay settlement amount mismatch: transfer amount does not match receipt.cost');
+      }
+    }
+
+    const rawReplayRef = metaObj.idempotencyKey || metaObj.receiptId || (metaObj.receipt && metaObj.receipt.receiptId) || null;
+    let replayKey = null;
+    if (rawReplayRef !== null) {
+      this._assertValidNodeId(String(rawReplayRef), 'receiptId');
+      replayKey = sha256Hex(encodeCompositeKey(entryType, String(rawReplayRef)));
+      if (this.settledAttestations.has(replayKey)) {
+        throw new DoubleSpendAttemptError(`Transfer or relay receipt already settled: ${rawReplayRef}`);
+      }
+    }
+
+    const rawNonce = metaObj.nonce !== undefined
+      ? metaObj.nonce
+      : (metaObj.attestationNonce !== undefined ? metaObj.attestationNonce : null);
+    if (rawNonce !== null) {
+      const validNonce = (
+        (typeof rawNonce === 'number' && Number.isSafeInteger(rawNonce) && rawNonce >= 0) ||
+        (typeof rawNonce === 'string' && rawNonce.trim().length > 0)
+      );
+      if (!validNonce) {
+        throw new TypeError('Invalid transfer nonce: must be a non-empty string or non-negative safe integer');
+      }
+      const senderNonces = this.usedNonces.get(fromId);
+      if (senderNonces && senderNonces.has(rawNonce)) {
+        throw new DoubleSpendAttemptError(`Transfer nonce already used for ${fromId}: ${rawNonce}`);
+      }
+    }
+
+    const fromAccount = this._accountMicro.get(fromId);
+    if (!fromAccount) {
+      throw new UnknownAccountError(`Unknown source account: ${fromId}`);
+    }
+    const availableMicro = fromAccount.balanceMicro - fromAccount.reservedMicro;
+    if (availableMicro < amountMicro || fromAccount.balanceMicro < amountMicro) {
+      throw new InsufficientCreditBalanceError(
+        `Insufficient credit balance for ${fromId}: available ${fromMicroCredits(availableMicro)}, required ${fromMicroCredits(amountMicro)}`
+      );
+    }
+
+    let toAccount = this._accountMicro.get(toId);
+    if (fromId !== toId) {
+      const currentToBalance = toAccount ? toAccount.balanceMicro : 0n;
+      if (currentToBalance + amountMicro > MAX_SAFE_CREDITS_MICRO) {
+        throw new CreditOverflowError(`Credit overflow: account ${toId} would exceed Number.MAX_SAFE_INTEGER`);
+      }
+    }
+
+    // Atomic BigInt micro-credit debit & credit
+    if (fromId === toId) {
+      fromAccount.totalSpentMicro += amountMicro;
+      fromAccount.totalEarnedMicro += amountMicro;
+      fromAccount.settledCount += 1;
+      this._syncAccountSnapshot(fromId);
+      toAccount = fromAccount;
+    } else {
+      if (!toAccount) {
+        toAccount = {
+          balanceMicro: 0n,
+          shardedReservedMicro: 0n,
+          unshardedReservedMicro: 0n,
+          reservedMicro: 0n,
+          totalEarnedMicro: 0n,
+          totalSpentMicro: 0n,
+          settledCount: 0
+        };
+        this._accountMicro.set(toId, toAccount);
+      }
+      fromAccount.balanceMicro -= amountMicro;
+      fromAccount.totalSpentMicro += amountMicro;
+      fromAccount.settledCount += 1;
+
+      toAccount.balanceMicro += amountMicro;
+      toAccount.totalEarnedMicro += amountMicro;
+      toAccount.settledCount += 1;
+
+      this._syncAccountSnapshot(fromId);
+      this._syncAccountSnapshot(toId);
+    }
+
+    if (replayKey) {
+      addBoundedSetEntry(this.settledAttestations, replayKey, this.maxReplayEntries);
+    }
+    if (rawNonce !== null) {
+      this._recordUsedNonce(fromId, rawNonce);
+    }
+
+    const transferredAmount = fromMicroCredits(amountMicro);
+    const fromBalance = fromMicroCredits(fromAccount.balanceMicro);
+    const toBalance = fromMicroCredits(toAccount.balanceMicro);
+
+    const rawReference = metaObj.referenceId || metaObj.receiptId || (metaObj.receipt && metaObj.receipt.receiptId) || metaObj.shardId;
+    const referenceId = (typeof rawReference === 'string' && rawReference.trim().length > 0)
+      ? rawReference.trim()
+      : `${entryType === 'RELAY_SETTLEMENT' ? 'relay' : 'transfer'}:${crypto.randomUUID()}`;
+
+    let metaHash = GENESIS_HASH;
+    if (Object.keys(metaObj).length > 0) {
+      const serializedMeta = canonicalJson(metaObj);
+      metaHash = serializedMeta ? sha256Hex(serializedMeta) : GENESIS_HASH;
+    }
+
+    const prevHash = this.auditLog.length > 0
+      ? this.auditLog[this.auditLog.length - 1].hash
+      : GENESIS_HASH;
+    const index = this.auditLog.length;
+    const timestamp = this._now();
+
+    const auditPayload = {
+      index,
+      timestamp,
+      type: entryType,
+      fromId: this._blindParticipantId('req', fromId),
+      toId: this._blindParticipantId('wrk', toId),
+      referenceId,
+      amount: transferredAmount,
+      fromBalance,
+      toBalance,
+      metaHash,
+      nonce: rawNonce,
+      prevHash
+    };
+    const hash = computeAuditEntryHash(auditPayload);
+    const auditEntry = Object.freeze({ ...auditPayload, hash });
+    this.auditLog.push(auditEntry);
+
+    const result = {
+      transferred: true,
+      type: entryType,
+      fromId,
+      toId,
+      amount: transferredAmount,
+      fromBalance,
+      toBalance,
+      referenceId,
+      metaHash,
+      auditHash: hash
+    };
+    this.emit('transferred', result);
+    return result;
+  }
+
+  /**
    * Verifies the integrity of the hash-chained audit log from genesis entry.
+   * Supports 'SETTLEMENT', 'TRANSFER', and 'RELAY_SETTLEMENT' entry schemas.
    * @returns {{ valid: boolean, length: number, error?: string }}
    */
   verifyAuditLog() {
@@ -1711,12 +1947,19 @@ class ProofOfComputeLedger extends EventEmitter {
         return { valid: false, length: this.auditLog.length, error: `Corrupted audit entry at index ${i}` };
       }
 
+      const expectedKeySet = entry.type === 'SETTLEMENT'
+        ? AUDIT_ENTRY_KEY_SET
+        : ((entry.type === 'TRANSFER' || entry.type === 'RELAY_SETTLEMENT') ? TRANSFER_AUDIT_ENTRY_KEY_SET : null);
+      if (!expectedKeySet) {
+        return { valid: false, length: this.auditLog.length, error: `Invalid audit entry schema at index ${i}` };
+      }
+
       const keys = Object.keys(entry);
-      if (keys.length !== AUDIT_ENTRY_KEY_SET.size) {
+      if (keys.length !== expectedKeySet.size) {
         return { valid: false, length: this.auditLog.length, error: `Invalid audit entry schema at index ${i}` };
       }
       for (const key of keys) {
-        if (!AUDIT_ENTRY_KEY_SET.has(key)) {
+        if (!expectedKeySet.has(key)) {
           return { valid: false, length: this.auditLog.length, error: `Invalid audit entry schema at index ${i}` };
         }
       }
@@ -1729,26 +1972,48 @@ class ProofOfComputeLedger extends EventEmitter {
         return { valid: false, length: this.auditLog.length, error: `Audit prevHash chain broken at index ${i}` };
       }
 
-      const validNonce = (
-        entry.attestationNonce === null ||
-        (typeof entry.attestationNonce === 'number' && Number.isSafeInteger(entry.attestationNonce) && entry.attestationNonce >= 0) ||
-        (typeof entry.attestationNonce === 'string' && entry.attestationNonce.trim().length > 0)
-      );
-      const validFields = (
-        entry.type === 'SETTLEMENT' &&
-        typeof entry.timestamp === 'number' && Number.isFinite(entry.timestamp) && entry.timestamp >= 0 &&
-        typeof entry.requesterId === 'string' && entry.requesterId.trim().length > 0 &&
-        typeof entry.workerId === 'string' && entry.workerId.trim().length > 0 &&
-        typeof entry.shardId === 'string' && entry.shardId.trim().length > 0 &&
-        typeof entry.cost === 'number' && Number.isFinite(entry.cost) && entry.cost >= 0 &&
-        typeof entry.requesterBalance === 'number' && Number.isFinite(entry.requesterBalance) && entry.requesterBalance >= 0 &&
-        typeof entry.workerBalance === 'number' && Number.isFinite(entry.workerBalance) && entry.workerBalance >= 0 &&
-        typeof entry.attestationHash === 'string' && /^[0-9a-f]{64}$/i.test(entry.attestationHash) &&
-        validNonce &&
-        typeof entry.hash === 'string' && /^[0-9a-f]{64}$/i.test(entry.hash)
-      );
-      if (!validFields) {
-        return { valid: false, length: this.auditLog.length, error: `Invalid audit entry schema at index ${i}` };
+      if (entry.type === 'SETTLEMENT') {
+        const validNonce = (
+          entry.attestationNonce === null ||
+          (typeof entry.attestationNonce === 'number' && Number.isSafeInteger(entry.attestationNonce) && entry.attestationNonce >= 0) ||
+          (typeof entry.attestationNonce === 'string' && entry.attestationNonce.trim().length > 0)
+        );
+        const validFields = (
+          typeof entry.timestamp === 'number' && Number.isFinite(entry.timestamp) && entry.timestamp >= 0 &&
+          typeof entry.requesterId === 'string' && entry.requesterId.trim().length > 0 &&
+          typeof entry.workerId === 'string' && entry.workerId.trim().length > 0 &&
+          typeof entry.shardId === 'string' && entry.shardId.trim().length > 0 &&
+          typeof entry.cost === 'number' && Number.isFinite(entry.cost) && entry.cost >= 0 &&
+          typeof entry.requesterBalance === 'number' && Number.isFinite(entry.requesterBalance) && entry.requesterBalance >= 0 &&
+          typeof entry.workerBalance === 'number' && Number.isFinite(entry.workerBalance) && entry.workerBalance >= 0 &&
+          typeof entry.attestationHash === 'string' && /^[0-9a-f]{64}$/i.test(entry.attestationHash) &&
+          validNonce &&
+          typeof entry.hash === 'string' && /^[0-9a-f]{64}$/i.test(entry.hash)
+        );
+        if (!validFields) {
+          return { valid: false, length: this.auditLog.length, error: `Invalid audit entry schema at index ${i}` };
+        }
+      } else {
+        const validNonce = (
+          entry.nonce === null ||
+          (typeof entry.nonce === 'number' && Number.isSafeInteger(entry.nonce) && entry.nonce >= 0) ||
+          (typeof entry.nonce === 'string' && entry.nonce.trim().length > 0)
+        );
+        const validFields = (
+          typeof entry.timestamp === 'number' && Number.isFinite(entry.timestamp) && entry.timestamp >= 0 &&
+          typeof entry.fromId === 'string' && entry.fromId.trim().length > 0 &&
+          typeof entry.toId === 'string' && entry.toId.trim().length > 0 &&
+          typeof entry.referenceId === 'string' && entry.referenceId.trim().length > 0 &&
+          typeof entry.amount === 'number' && Number.isFinite(entry.amount) && entry.amount >= 0 &&
+          typeof entry.fromBalance === 'number' && Number.isFinite(entry.fromBalance) && entry.fromBalance >= 0 &&
+          typeof entry.toBalance === 'number' && Number.isFinite(entry.toBalance) && entry.toBalance >= 0 &&
+          typeof entry.metaHash === 'string' && /^[0-9a-f]{64}$/i.test(entry.metaHash) &&
+          validNonce &&
+          typeof entry.hash === 'string' && /^[0-9a-f]{64}$/i.test(entry.hash)
+        );
+        if (!validFields) {
+          return { valid: false, length: this.auditLog.length, error: `Invalid audit entry schema at index ${i}` };
+        }
       }
 
       const expectedHash = computeAuditEntryHash(entry);

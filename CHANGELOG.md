@@ -2,6 +2,25 @@
 
 All notable changes to **Open-Side (Single Compute Sea Protocol)** are documented in this file.
 
+## [1.1.0] - 2026-12-03
+
+### Added
+- **SCS-002 Protocol Specification (`docs/specs/SCS-002-protocol.md`)**: Backward-compatible v1.1 extension defining opportunistic host protection, multi-stage DAG scheduling, Byzantine quorum + speculative endgame, blinded `Duplex` relay tunneling, `CapabilityGossip`, opt-in LAN discovery, dual-ABI WASI Preview 1, persistent ledger accounting, `/v1/responses`, and MCP.
+- **7 Production CLI Commands (`bin/open-side.js`)**: Added `run` (JS/WASM/WASI/DAG with `--verify poc|quorum`), `peers` (`--discover`, `--ready-only`), `ledger` (`status`, `verify`, `export`, `transfer`), `bench`, `relay`, `mcp` (`stdio` & loopback HTTP `/mcp`), and `service` (`render`, `install`, `uninstall`, `status` for `systemd`, `launchd`, and `windows`).
+- **Opportunistic Host Guardrails (`src/config.js`, `src/router.js`)**: Added `thermal`, `power` (`pauseOnBattery: false, minBatteryPct: 25`), `gameMode` (`maxEventLoopDelayMs`, `maxGpuUtilRatio`, `processWatchlist`), `schedule.idleOnly`, and cached non-blocking OS probes (`refreshHostProbes()`), exposing only quantized `thermalBucket` and `powerBucket` in public telemetry.
+- **Multi-Stage DAG & 2-of-3 Speculative Endgame (`src/index.js`, `src/router.js`)**: Added `ComputeSea.submitDAG()` with cycle/depth validation and `scoreStagePlacement()` locality scoring, plus replica-qualified quorum consensus (`${shardId}#r${index}`, `quorumFallback: 'fail' | 'best-effort'`) and `CANCEL` / `'cancelShard'` straggler abort with escrow release.
+- **Blinded Relay, LWW Gossip & Opt-In LAN Discovery (`src/transport/relay.js`, `src/gossip.js`, `src/node.js`)**: Added `BlindedRelayServer`, `BlindedRelayClient`, `RelayTunnelStream`, `verifyRelayReceipt`, `P2PNode.attachTransportStream(duplex)`, `CapabilityGossip` (`balanced` mode only), and `LanDiscovery` (`239.255.79.83:41234`, explicitly rejecting OS mDNS port `5353`).
+- **Persistent Ledger & Atomic Transfers (`src/ledger.js`, `src/index.js`, `src/config.js`)**: Added `resolveStatePaths().ledgerFile`, `ComputeSea.loadLedger()` / `saveLedger()` (`exportState()` / `fromState()` + `verifyAuditLog()`), and `ProofOfComputeLedger.transfer()` supporting `'TRANSFER'` and `'RELAY_SETTLEMENT'` hash-chained entries.
+- **Dual-ABI WASI Preview 1 (`src/wasm.js`)**: Added lazy `node:wasi` (`isWasiAvailable()`, safe on unflagged Node 18), isolated `preopens: {}` & `env: {}` across `WasmEngine` and `WasmWorkerPool` for both `_start()` (`stdin`/`stdout` JSON) and `openside_alloc`/`openside_exec` linear-memory ABI, plus `cancel()` / `AbortSignal`.
+- **AI Gateway `/v1/responses`, Upstream Proxy & Native MCP (`src/gateway.js`, `src/mcp.js`)**: Added OpenAI `POST /v1/responses` (with bounded 256-entry LRU `previous_response_id`), opt-in loopback `--upstream` proxy (`validateUpstreamUrl()`), and `OpenSideMcpServer` (`stdio` + `POST /mcp` exposing 6 MCP tools).
+- **Upgraded Control Center (`src/ui.js`)**: Added host guardrail/probe cards, quorum consensus metrics, relay/discovery status, and Gateway/MCP/WASI capability telemetry with deep-merged `/api/config/guardrails`.
+- **Competitive Benchmark & EGM Artifacts**: Added `docs/reports/competitive-benchmark-2026.md`, `concepts_brief.md`, and `docs/reports/scs-002-goldfish-review.md`.
+
+### Changed & Fixed
+- **Parallel Test Stability (`F32.02`)**: Forwarded `defaultShardTimeoutMs` (`10000ms`) into `StandbySandbox` instances in `ComputeSea` and `addLocalWorker()`, fixed `dispatchEpoch` capture across epoch rotation, and synchronized `P2PNode` bandwidth limiting (`BandwidthLimitError`) with `GridRouter`.
+- **Hardened Transport, UI & Daemon Boundaries**: Enforced `requireEphemeralKey` in `strict` mode (`src/node.js`), tightened loopback `Host`/`Origin` pinning and `textContent` DOM updates (`src/ui.js`), eliminated unsigned invite fallback, sanitized `systemd` unit fields, and verified full `types/index.d.ts` parity (`npm run test:types`).
+- **GitHub Automation**: Added tag-driven release workflow (`.github/workflows/release.yml`), expanded CI smoke tests, and tailored issue/PR templates.
+
 ## [1.0.0] - 2026-11-26
 
 ### Added

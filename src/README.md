@@ -51,18 +51,22 @@ High-altitude architectural blueprint and contract rollup for the Open-Side Sing
 
 | Subsystem Module | Key Exported Symbols | Architectural Role & Responsibilities |
 | :--- | :--- | :--- |
-| `index.js` | `ComputeSea`, `OpenSideProtocol`, `OpenSideGateway` | Protocol orchestration facade managing lifecycle, local workers, key rotation, workload submission, queue draining, and consensus aggregation. |
+| `index.js` | `ComputeSea`, `OpenSideProtocol`, `OpenSideGateway` | Protocol orchestration facade managing lifecycle, local workers, key rotation, DAG/quorum workload submission, ledger persistence, opt-in auto-discovery, and consensus aggregation. |
+| `config.js` | `PRIVACY_PRESETS`, `DEFAULT_GUARDRAILS`, `normalizeGuardrails`, `resolveStatePaths` | Privacy Shield presets (`local`, `balanced`, `strict`), thermal/power/game-mode/schedule guardrails, and OS AppData paths. |
 | `crypto.js` | `MeshCryptoEngine` | Cryptographic identity generation, key exchange, session key derivation, authenticated shard encryption/decryption, anti-replay drift checks, and PoC signing. |
-| `router.js` | `GridRouter`, `QueueFullError` | Hardware telemetry sampling (`os.cpus()`, `os.freemem()`), load shedding, peer selection, task queueing, dynamic tiering, and 2-of-3 Byzantine majority consensus. |
+| `router.js` | `GridRouter`, `QueueFullError` | Hardware telemetry sampling (`os.cpus()`, `os.freemem()`), cached OS thermal/power/GPU/game-mode probes, load shedding, DAG placement scoring, peer selection, dynamic tiering, and 2-of-3 Byzantine majority consensus. |
 | `sandbox.js` | `StandbySandbox`, `StandbyWorkerPool` | Hardened zero-trust execution sandbox: isolated `node:vm` contexts, AST forbidden-token scanning, microtask loop interception, and pooled `worker_threads` with heap caps. |
-| `node.js` | `P2PNode`, `P2PStream`, `FrameTooLargeError`, `HandshakeTimeoutError`, `SocketDestroyedError` | Zero-dependency P2P transport daemon over TCP/IPC, binary wire framing (`node:v8`), multiplexed bidirectional streams, and encrypted wire sessions. |
-| `ledger.js` | `ProofOfComputeLedger`, `DoubleSpendAttemptError`, `InsufficientCreditBalanceError` | Anti-replay micro-credit economic ledger: deterministic PoC verification, escrow management, double-spend prevention, and SHA-256 hash-chained audit logging. |
+| `node.js` | `P2PNode`, `P2PStream`, `LanDiscovery`, `BandwidthLimitError`, `FrameTooLargeError`, `HandshakeTimeoutError`, `SocketDestroyedError` | Zero-dependency P2P transport over TCP/IPC/`Duplex` streams, binary wire framing (`node:v8`), multiplexed bidirectional streams, bandwidth token limiting, and opt-in `balanced` LAN multicast. |
+| `gossip.js` | `CapabilityGossip`, `QUANTIZED_CAPABILITY_KEYS` | Bounded LWW-Set CRDT gossip over `P2PStream` (`balanced` mode only), sharing strictly quantized capability buckets. |
+| `ledger.js` | `ProofOfComputeLedger`, `DoubleSpendAttemptError`, `InsufficientCreditBalanceError` | Anti-replay micro-credit economic ledger: deterministic PoC verification, escrow management, atomic `transfer()`, double-spend prevention, and SHA-256 hash-chained audit logging. |
 | `checkpoint.js`| `CheckpointManager` | Periodic state snapshotting and restoration using structured `node:v8` serialization with constant-time SHA-256 integrity digests and LRU eviction. |
 | `dht.js` | `KademliaDHT`, `RoutingTable`, `KBucket`, `xorDistance` | Distributed hash table with 160-bit XOR metric, 160 $k$-buckets ($k=20, \alpha=3$), RPC handling (`PING`, `STORE`, `FIND_NODE`, `FIND_VALUE`), and routing table maintenance. |
-| `wasm.js` | `WasmEngine`, `isValidWasmHeader`, `createMinimalAddWasm` | High-performance WebAssembly sandboxed runtime with strict memory limits, import restrictions, and execution timeout protection. |
+| `wasm.js` | `WasmEngine`, `WasmWorkerPool`, `isWasiAvailable`, `isValidWasmHeader`, `createMinimalAddWasm` | WebAssembly and lazy dual-ABI WASI Preview 1 (`_start()` + `openside_alloc`/`openside_exec`) sandboxed runtime with memory limits, cancellation, and timeout protection. |
 | `daemon.js` | `OpenSideDaemon` | Production multi-process cluster orchestrator (`node:cluster`), sliding crash window with self-healing, atomic PID lockfiles, and rotating log streams. |
-| `gateway.js` | `OpenSideGateway` | Drop-in AI HTTP gateway compatible with OpenAI (`/v1/chat/completions`) and Anthropic (`/v1/messages`), streaming SSE chunks directly from mesh shards. |
-| `transport/` | `nat.js`, `websocket.js` | RFC 5389 STUN NAT traversal, UDP hole-punching coordinator, and RFC 6455 WebSocket client/server engine. See [`src/transport/README.md`](./transport/README.md). |
+| `gateway.js` | `OpenSideGateway` | Drop-in AI HTTP gateway supporting OpenAI (`/v1/chat/completions`, `/v1/embeddings`, `/v1/responses`), Anthropic (`/v1/messages`), loopback `--upstream` proxying, and `/mcp`. |
+| `mcp.js` | `OpenSideMcpServer`, `MCP_TOOLS` | Zero-dependency Model Context Protocol (JSON-RPC 2.0) server over `stdio` and HTTP exposing status, capability, peer, run, ledger, and benchmark tools. |
+| `ui.js` | `OpenSideUI` | Loopback-pinned (`127.0.0.1`) Web Control Center with SSE live telemetry, Privacy Shield & guardrail controls, consensus/relay status, and invite management. |
+| `transport/` | `nat.js`, `websocket.js`, `invite.js`, `relay.js` | RFC 5389 STUN NAT traversal, UDP hole punching, RFC 6455 WebSockets, signed `openside://`/`.osmesh` invites, and zero-knowledge `BlindedRelayServer`/`Client` `Duplex` tunnels. See [`src/transport/README.md`](./transport/README.md). |
 
 ---
 
@@ -94,7 +98,7 @@ High-altitude architectural blueprint and contract rollup for the Open-Side Sing
 ## Subsystem Verification Matrix
 
 ```sh
-# 1. Run complete unified test suite (466 tests, 42 suites)
+# 1. Run complete unified test suite (307 tests, 40 suites)
 npm test
 
 # 2. Run specific subsystem test suites

@@ -15,12 +15,12 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
-        node-version: ['18', '20', '22']
+        node-version: ['18', '20', '22', '24']
         include:
           - os: windows-latest
-            node-version: '20'
+            node-version: '22'
           - os: macos-latest
-            node-version: '20'
+            node-version: '22'
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -45,9 +45,15 @@ jobs:
           node bin/open-side.js --help
           node bin/open-side.js info --json
           node bin/open-side.js doctor --json
+          node bin/open-side.js run --code "return data.map(x => x * 2);" --data "[1,2,3]" --json
+          node bin/open-side.js bench --iterations 2 --json
+          node bin/open-side.js service render --target systemd --json
 
-      - name: Run protocol test suite
+      - name: Run protocol test suite (parallel)
         run: npm test
+
+      - name: Run protocol test suite (sequential CI mode)
+        run: npm run test:ci
 
       - name: Run protocol simulation
         run: npm start

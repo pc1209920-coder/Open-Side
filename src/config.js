@@ -86,6 +86,20 @@ const DEFAULT_GUARDRAILS = Object.freeze({
     startHour: 22,
     endHour: 7,
     idleOnly: true
+  }),
+  thermal: Object.freeze({
+    enabled: true,
+    maxTempC: 80
+  }),
+  power: Object.freeze({
+    pauseOnBattery: false,
+    minBatteryPct: 25
+  }),
+  gameMode: Object.freeze({
+    enabled: true,
+    maxEventLoopDelayMs: 50,
+    maxGpuUtilRatio: 0.30,
+    processWatchlist: Object.freeze([])
   })
 });
 
@@ -118,7 +132,7 @@ function getAppDataDir(options = {}) {
 /**
  * Computes standard runtime file paths inside the Open-Side AppData directory.
  * @param {object} [options]
- * @returns {{ dataDir: string, logsDir: string, meshesDir: string, configPath: string, pidFile: string, logFile: string, ctlSocketPath: string }}
+ * @returns {{ dataDir: string, logsDir: string, meshesDir: string, configPath: string, ledgerFile: string, pidFile: string, logFile: string, ctlSocketPath: string }}
  */
 function resolveStatePaths(options = {}) {
   const dataDir = getAppDataDir(options);
@@ -134,6 +148,7 @@ function resolveStatePaths(options = {}) {
     logsDir,
     meshesDir,
     configPath: path.join(dataDir, 'config.json'),
+    ledgerFile: path.join(dataDir, 'ledger.json'),
     pidFile: path.join(dataDir, 'daemon.pid'),
     logFile: path.join(logsDir, 'daemon.log'),
     ctlSocketPath
@@ -168,7 +183,7 @@ function getPrivacyPreset(presetName = DEFAULT_PRIVACY_PRESET) {
 }
 
 /**
- * Validates and normalizes resource, bandwidth, and schedule guardrails.
+ * Validates and normalizes resource, bandwidth, schedule, thermal, power, and game-mode guardrails.
  * @param {object} [input]
  * @returns {object}
  */
@@ -194,6 +209,32 @@ function normalizeGuardrails(input = {}) {
     idleOnly: rawSched.idleOnly !== undefined ? Boolean(rawSched.idleOnly) : DEFAULT_GUARDRAILS.schedule.idleOnly
   };
 
+  const rawThermal = src.thermal && typeof src.thermal === 'object' ? src.thermal : {};
+  const thermal = {
+    enabled: rawThermal.enabled !== undefined ? Boolean(rawThermal.enabled) : DEFAULT_GUARDRAILS.thermal.enabled,
+    maxTempC: Math.round(clamp(rawThermal.maxTempC, 30, 115, DEFAULT_GUARDRAILS.thermal.maxTempC))
+  };
+
+  const rawPower = src.power && typeof src.power === 'object' ? src.power : {};
+  const power = {
+    pauseOnBattery: rawPower.pauseOnBattery !== undefined ? Boolean(rawPower.pauseOnBattery) : DEFAULT_GUARDRAILS.power.pauseOnBattery,
+    minBatteryPct: Math.round(clamp(rawPower.minBatteryPct, 5, 95, DEFAULT_GUARDRAILS.power.minBatteryPct))
+  };
+
+  const rawGame = src.gameMode && typeof src.gameMode === 'object' ? src.gameMode : {};
+  const processWatchlist = Array.isArray(rawGame.processWatchlist)
+    ? rawGame.processWatchlist
+        .map((item) => String(item || '').trim())
+        .filter((item) => item.length > 0 && item.length <= 128)
+        .slice(0, 64)
+    : [];
+  const gameMode = {
+    enabled: rawGame.enabled !== undefined ? Boolean(rawGame.enabled) : DEFAULT_GUARDRAILS.gameMode.enabled,
+    maxEventLoopDelayMs: Math.round(clamp(rawGame.maxEventLoopDelayMs, 5, 5000, DEFAULT_GUARDRAILS.gameMode.maxEventLoopDelayMs)),
+    maxGpuUtilRatio: Number(clamp(rawGame.maxGpuUtilRatio, 0.05, 1.0, DEFAULT_GUARDRAILS.gameMode.maxGpuUtilRatio).toFixed(2)),
+    processWatchlist
+  };
+
   return {
     maxCpuThreshold: Number(maxCpuThreshold.toFixed(2)),
     minFreeMemRatio: Number(minFreeMemRatio.toFixed(2)),
@@ -201,7 +242,23 @@ function normalizeGuardrails(input = {}) {
     maxConcurrentShards,
     maxUploadKbps,
     maxDownloadKbps,
-    schedule
+    schedule,
+    thermal,
+    power,
+    gameMode
+  };
+}
+
+function mergeGuardrailInputs(base = {}, override = {}) {
+  const b = base && typeof base === 'object' ? base : {};
+  const o = override && typeof override === 'object' ? override : {};
+  return {
+    ...b,
+    ...o,
+    schedule: { ...(b.schedule || {}), ...(o.schedule || {}) },
+    thermal: { ...(b.thermal || {}), ...(o.thermal || {}) },
+    power: { ...(b.power || {}), ...(o.power || {}) },
+    gameMode: { ...(b.gameMode || {}), ...(o.gameMode || {}) }
   };
 }
 
@@ -246,7 +303,7 @@ function loadConfig(options = {}) {
 
   const presetId = persisted.privacyPreset || options.privacyPreset || DEFAULT_PRIVACY_PRESET;
   const preset = getPrivacyPreset(presetId);
-  const guardrails = normalizeGuardrails({ ...persisted.guardrails, ...(options.guardrails || {}) });
+  const guardrails = normalizeGuardrails(mergeGuardrailInputs(persisted.guardrails, options.guardrails));
 
   return {
     version: 1,
@@ -269,7 +326,7 @@ function saveConfig(configData = {}, options = {}) {
   ensureStateDir(paths.dataDir);
   const current = loadConfig(options);
   const nextPreset = getPrivacyPreset(configData.privacyPreset || current.privacyPreset);
-  const nextGuardrails = normalizeGuardrails({ ...current.guardrails, ...(configData.guardrails || {}) });
+  const nextGuardrails = normalizeGuardrails(mergeGuardrailInputs(current.guardrails, configData.guardrails));
   const nextTrusted = Array.isArray(configData.trustedMeshes)
     ? configData.trustedMeshes.slice(0, 64)
     : current.trustedMeshes;

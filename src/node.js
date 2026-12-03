@@ -1,4 +1,5 @@
 const net = require('node:net');
+const dgram = require('node:dgram');
 const EventEmitter = require('node:events');
 const crypto = require('node:crypto');
 const os = require('node:os');
@@ -8,9 +9,15 @@ const { Duplex } = require('node:stream');
 
 const { MeshCryptoEngine } = require('./crypto');
 const { StandbySandbox } = require('./sandbox');
+const { WebRtcDataChannelStream } = require('./transport/webrtc');
+const { isQuicDuplex } = require('./transport/quic');
 
 const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_PORT = 0;
+const DEFAULT_LAN_MULTICAST_ADDR = '239.255.79.83';
+const DEFAULT_LAN_MULTICAST_PORT = 41234;
+const RESERVED_MDNS_PORT = 5353;
+const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
 const DEFAULT_MAX_FRAME_SIZE = 16 * 1024 * 1024; // 16 MB
 const DEFAULT_MAX_PRE_AUTH_BYTES = 64 * 1024; // 64 KB pre-auth ceiling
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 5000;
@@ -79,6 +86,319 @@ class MultiplexError extends Error {
     super(message);
     this.name = 'MultiplexError';
     this.code = code;
+  }
+}
+
+class BandwidthLimitError extends Error {
+  constructor(message, details = {}) {
+    super(message);
+    this.name = 'BandwidthLimitError';
+    this.code = 'ERR_BANDWIDTH_EXCEEDED';
+    this.direction = details.direction || null;
+    this.bytes = details.bytes || 0;
+    this.waitMs = details.waitMs || 0;
+  }
+}
+
+function isMulticastIpv4(ip) {
+  if (!net.isIPv4(ip)) return false;
+  const firstOctet = parseInt(ip.split('.')[0], 10);
+  return firstOctet >= 224 && firstOctet <= 239;
+}
+
+/**
+ * Opt-in site-local UDP multicast LAN discovery (default 239.255.79.83:41234, never 5353).
+ * Strictly active in 'balanced' privacyMode only; disabled fail-closed in 'local' and 'strict'.
+ */
+class LanDiscovery extends EventEmitter {
+  constructor(options = {}) {
+    super();
+    const opts = options && typeof options === 'object' ? options : {};
+    this.privacyMode = opts.privacyMode || 'balanced';
+    if (!['local', 'balanced', 'strict'].includes(this.privacyMode)) {
+      throw new TypeError(`Invalid privacyMode: ${this.privacyMode}`);
+    }
+
+    this.multicastAddress = opts.multicastAddress !== undefined
+      ? opts.multicastAddress
+      : (opts.address !== undefined ? opts.address : DEFAULT_LAN_MULTICAST_ADDR);
+    if (typeof this.multicastAddress !== 'string' || !net.isIP(this.multicastAddress)) {
+      throw new TypeError(`Invalid multicastAddress: ${this.multicastAddress}`);
+    }
+
+    this.port = opts.port !== undefined ? opts.port : DEFAULT_LAN_MULTICAST_PORT;
+    if (!Number.isSafeInteger(this.port) || this.port < 0 || this.port > 65535) {
+      throw new RangeError('Invalid LAN discovery port: must be an integer between 0 and 65535');
+    }
+    if (this.port === RESERVED_MDNS_PORT) {
+      throw new RangeError('Port 5353 is reserved for OS mDNS and cannot be used by LanDiscovery');
+    }
+
+    this.bindAddress = opts.bindAddress !== undefined ? opts.bindAddress : '0.0.0.0';
+    this.multicastTtl = Number.isSafeInteger(opts.multicastTtl) && opts.multicastTtl >= 1 ? opts.multicastTtl : 1;
+    this.multicastLoopback = opts.multicastLoopback !== undefined ? Boolean(opts.multicastLoopback) : true;
+    this.announceIntervalMs = Number.isFinite(opts.announceIntervalMs) && opts.announceIntervalMs > 0
+      ? opts.announceIntervalMs
+      : 5000;
+    this.peerTtlMs = Number.isFinite(opts.peerTtlMs) && opts.peerTtlMs > 0 ? opts.peerTtlMs : 30000;
+    this.maxPeers = Number.isSafeInteger(opts.maxPeers) && opts.maxPeers > 0 ? opts.maxPeers : 256;
+    this.maxDriftMs = Number.isFinite(opts.maxDriftMs) && opts.maxDriftMs > 0 ? opts.maxDriftMs : DEFAULT_TIME_DRIFT_MS;
+    this.requireSignature = opts.requireSignature !== undefined ? Boolean(opts.requireSignature) : false;
+
+    this.nodeId = opts.nodeId || (opts.crypto && opts.crypto.nodeId) || null;
+    this.publicKey = opts.publicKey || (opts.crypto && opts.crypto.publicKey) || null;
+    this.identityPublicKey = opts.identityPublicKey || (opts.crypto && opts.crypto.identityPublicKeyHex) || null;
+    this.listenPort = opts.listenPort || 0;
+    this.capabilities = opts.capabilities && typeof opts.capabilities === 'object' ? opts.capabilities : null;
+    this.crypto = opts.crypto || null;
+
+    this._dgram = opts.dgram || dgram;
+    this._now = typeof opts.now === 'function' ? opts.now : () => Date.now();
+    this.socket = null;
+    this.boundPort = null;
+    this.started = false;
+    this._announceTimer = null;
+    this.discoveredPeers = new Map();
+  }
+
+  isEnabled() {
+    return this.privacyMode === 'balanced';
+  }
+
+  _assertBalancedMode() {
+    if (this.privacyMode !== 'balanced') {
+      const err = new Error(`LanDiscovery is disabled in '${this.privacyMode}' privacyMode (balanced mode only)`);
+      err.code = 'ERR_PRIVACY_DISCOVERY_DISABLED';
+      throw err;
+    }
+  }
+
+  async start(options = {}) {
+    this._assertBalancedMode();
+    if (this.started && this.socket) {
+      return { address: this.multicastAddress, port: this.boundPort || this.port };
+    }
+    if (options.listenPort !== undefined) {
+      this.listenPort = options.listenPort;
+    }
+
+    const sock = this._dgram.createSocket({ type: 'udp4', reuseAddr: true });
+    this.socket = sock;
+
+    await new Promise((resolve, reject) => {
+      let settled = false;
+      const onErr = (err) => {
+        if (!settled) {
+          settled = true;
+          sock.removeListener('listening', onListen);
+          try { sock.close(); } catch {}
+          if (this.socket === sock) this.socket = null;
+          reject(err);
+        }
+      };
+      const onListen = () => {
+        if (settled) return;
+        settled = true;
+        sock.removeListener('error', onErr);
+        const addr = typeof sock.address === 'function' ? sock.address() : { port: this.port };
+        this.boundPort = addr && typeof addr.port === 'number' ? addr.port : this.port;
+        if (isMulticastIpv4(this.multicastAddress)) {
+          try {
+            if (typeof sock.addMembership === 'function') sock.addMembership(this.multicastAddress);
+          } catch {}
+          try {
+            if (typeof sock.setMulticastTTL === 'function') sock.setMulticastTTL(this.multicastTtl);
+          } catch {}
+          try {
+            if (typeof sock.setMulticastLoopback === 'function') sock.setMulticastLoopback(this.multicastLoopback);
+          } catch {}
+        }
+        resolve();
+      };
+      sock.once('error', onErr);
+      sock.once('listening', onListen);
+      try {
+        sock.bind(this.port, this.bindAddress);
+      } catch (err) {
+        onErr(err);
+      }
+    });
+
+    this.started = true;
+    sock.on('error', (err) => {
+      this.emit('warn', err);
+    });
+    sock.on('message', (msg, rinfo) => {
+      this._handlePacket(msg, rinfo);
+    });
+
+    if (options.autoAnnounce !== false && this.listenPort > 0 && this.nodeId && this.publicKey) {
+      this.announce();
+    }
+    if (options.periodic !== false) {
+      this._announceTimer = setInterval(() => {
+        if (this.listenPort > 0 && this.nodeId && this.publicKey) {
+          try { this.announce(); } catch {}
+        }
+      }, this.announceIntervalMs);
+      if (typeof this._announceTimer.unref === 'function') {
+        this._announceTimer.unref();
+      }
+    }
+
+    return { address: this.multicastAddress, port: this.boundPort || this.port };
+  }
+
+  announce(overrides = {}) {
+    this._assertBalancedMode();
+    if (!this.started || !this.socket) {
+      return false;
+    }
+    const listenPort = overrides.listenPort !== undefined ? overrides.listenPort : this.listenPort;
+    if (!Number.isSafeInteger(listenPort) || listenPort <= 0 || listenPort > 65535) {
+      return false;
+    }
+    const nodeId = overrides.nodeId || this.nodeId;
+    const publicKey = overrides.publicKey || this.publicKey;
+    const identityPublicKey = overrides.identityPublicKey || this.identityPublicKey || null;
+    if (typeof nodeId !== 'string' || !nodeId || typeof publicKey !== 'string' || !publicKey) {
+      return false;
+    }
+
+    const msg = {
+      kind: 'OPENSIDE_LAN_ANNOUNCE',
+      version: 2,
+      nodeId,
+      publicKey,
+      ...(identityPublicKey ? { identityPublicKey } : {}),
+      port: listenPort,
+      timestamp: this._now(),
+      nonce: crypto.randomBytes(12).toString('hex')
+    };
+    const caps = overrides.capabilities || this.capabilities;
+    if (caps && typeof caps === 'object') {
+      msg.capabilities = {
+        ...(caps.tier ? { tier: String(caps.tier) } : {}),
+        ...(caps.loadBucket ? { loadBucket: String(caps.loadBucket) } : {}),
+        ...(caps.memBucket ? { memBucket: String(caps.memBucket) } : {}),
+        ...(caps.relayReady !== undefined ? { relayReady: Boolean(caps.relayReady) } : {})
+      };
+    }
+
+    if (this.crypto && typeof this.crypto.signAttestation === 'function' && identityPublicKey) {
+      const transcript = `lan:${msg.nodeId}:${msg.publicKey}:${identityPublicKey}:${msg.port}:${msg.timestamp}:${msg.nonce}`;
+      msg.signature = this.crypto.signAttestation(transcript);
+    }
+
+    const buf = Buffer.from(JSON.stringify(msg), 'utf8');
+    const targetPort = overrides.targetPort || this.port || this.boundPort;
+    const targetAddr = overrides.targetAddress || this.multicastAddress;
+    this.socket.send(buf, 0, buf.length, targetPort, targetAddr, (err) => {
+      if (err) this.emit('warn', err);
+    });
+    return true;
+  }
+
+  _handlePacket(rawMsg, rinfo) {
+    if (!Buffer.isBuffer(rawMsg) || rawMsg.length === 0 || rawMsg.length > 8192) return;
+    let msg;
+    try {
+      msg = JSON.parse(rawMsg.toString('utf8'));
+    } catch {
+      return;
+    }
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return;
+    if (msg.kind !== 'OPENSIDE_LAN_ANNOUNCE') return;
+    if (typeof msg.nodeId !== 'string' || !msg.nodeId || typeof msg.publicKey !== 'string' || !msg.publicKey) return;
+    if (this.nodeId && msg.nodeId === this.nodeId) return;
+
+    const expectedNodeId = crypto.createHash('sha256').update(msg.publicKey).digest('hex').slice(0, 40);
+    if (msg.nodeId !== expectedNodeId) return;
+    if (!Number.isSafeInteger(msg.port) || msg.port <= 0 || msg.port > 65535) return;
+    if (typeof msg.timestamp !== 'number' || !Number.isFinite(msg.timestamp)) return;
+    if (Math.abs(this._now() - msg.timestamp) > this.maxDriftMs) return;
+
+    if (msg.signature && msg.identityPublicKey) {
+      try {
+        const transcript = `lan:${msg.nodeId}:${msg.publicKey}:${msg.identityPublicKey}:${msg.port}:${msg.timestamp}:${msg.nonce || ''}`;
+        const keyDer = Buffer.from(String(msg.identityPublicKey), 'hex');
+        const pubObj = keyDer.length === 32
+          ? crypto.createPublicKey({ key: Buffer.concat([ED25519_SPKI_PREFIX, keyDer]), format: 'der', type: 'spki' })
+          : crypto.createPublicKey({ key: keyDer, format: 'der', type: 'spki' });
+        const prefixedBytes = Buffer.from(`open-side:v1:attestation:${transcript}`, 'utf8');
+        const sigBuf = Buffer.from(String(msg.signature), 'hex');
+        if (!crypto.verify(null, prefixedBytes, pubObj, sigBuf)) {
+          return;
+        }
+      } catch {
+        return;
+      }
+    } else if (this.requireSignature) {
+      return;
+    }
+
+    const peer = {
+      nodeId: msg.nodeId,
+      publicKey: msg.publicKey,
+      identityPublicKey: msg.identityPublicKey || null,
+      host: (rinfo && rinfo.address) ? rinfo.address : '127.0.0.1',
+      port: msg.port,
+      capabilities: msg.capabilities || null,
+      lastSeen: this._now()
+    };
+
+    if (this.discoveredPeers.has(peer.nodeId)) {
+      this.discoveredPeers.delete(peer.nodeId);
+    } else {
+      while (this.discoveredPeers.size >= this.maxPeers) {
+        const oldest = this.discoveredPeers.keys().next().value;
+        if (oldest === undefined) break;
+        this.discoveredPeers.delete(oldest);
+      }
+    }
+    this.discoveredPeers.set(peer.nodeId, peer);
+    this.emit('peerDiscovered', peer);
+    this.emit('peer', peer);
+  }
+
+  getDiscoveredPeers() {
+    const now = this._now();
+    const active = [];
+    for (const [id, peer] of this.discoveredPeers.entries()) {
+      if (now - peer.lastSeen > this.peerTtlMs) {
+        this.discoveredPeers.delete(id);
+      } else {
+        active.push({ ...peer });
+      }
+    }
+    return active;
+  }
+
+  async stop() {
+    if (this._announceTimer) {
+      clearInterval(this._announceTimer);
+      this._announceTimer = null;
+    }
+    const sock = this.socket;
+    this.socket = null;
+    this.started = false;
+    this.boundPort = null;
+    if (!sock) return;
+
+    if (isMulticastIpv4(this.multicastAddress) && typeof sock.dropMembership === 'function') {
+      try { sock.dropMembership(this.multicastAddress); } catch {}
+    }
+    await new Promise((resolve) => {
+      try {
+        sock.close(() => resolve());
+      } catch {
+        resolve();
+      }
+    });
+  }
+
+  close() {
+    return this.stop();
   }
 }
 
@@ -295,6 +615,20 @@ class P2PNode extends EventEmitter {
     this._sandboxOptions = options.sandboxOptions || {};
     this.sandbox = options.sandbox || null;
     this.router = options.router || null;
+    this.bandwidthLimiter = options.bandwidthLimiter !== undefined
+      ? options.bandwidthLimiter
+      : (this.router && (typeof this.router.consumeBandwidth === 'function' || typeof this.router.canConsumeBandwidth === 'function')
+        ? this.router
+        : null);
+    this.privacyMode = options.privacyMode || 'balanced';
+    this.autoDiscover = Boolean(options.autoDiscover);
+    this.browserWasmWorker = options.browserWasmWorker ?? null;
+    if (this.browserWasmWorker && (!['balanced', 'strict'].includes(this.privacyMode) ||
+        this.browserWasmWorker.privacyMode !== this.privacyMode ||
+        typeof this.browserWasmWorker.execute !== 'function')) {
+      throw new TypeError('Browser WASM workers require balanced or strict Privacy Shield');
+    }
+    this.lanDiscovery = options.lanDiscovery || null;
 
     if (options.enforceTelemetry !== undefined) {
       this.enforceTelemetry = Boolean(options.enforceTelemetry);
@@ -344,7 +678,12 @@ class P2PNode extends EventEmitter {
     this.maxPinnedPeerKeys = options.maxPinnedPeerKeys !== undefined
       ? options.maxPinnedPeerKeys
       : MAX_PINNED_PEER_KEYS;
-    this.noPexShare = Boolean(options.noPexShare);
+    this.noPexShare = this.privacyMode === 'strict' || Boolean(options.noPexShare);
+    this.requireEphemeralKey = this.privacyMode === 'strict' || Boolean(options.requireEphemeralKey);
+    if (this.browserWasmWorker) {
+      this.requireHandshakeSignature = true;
+      this.enforceTelemetry = true;
+    }
     this._pexRateLimits = new Map();
     this._listeningPromise = null;
     this._closePromise = null;
@@ -647,10 +986,77 @@ class P2PNode extends EventEmitter {
   }
 
   /**
-   * Connects to a remote TCP or local IPC peer endpoint and attaches the framed wire parser.
-   * @param {{ host?: string, port?: number, ipcPath?: string, connectTimeoutMs?: number } | string} endpoint
+   * Attaches an already-connected Duplex stream (such as a BlindedRelayClient tunnel)
+   * to P2PNode's framing, handshake, and encrypted multiplex pipeline.
+   * @param {import('node:stream').Duplex} duplex
+   * @param {object} [opts]
+   * @returns {import('node:stream').Duplex}
+   */
+  attachTransportStream(duplex, opts = {}) {
+    if (!duplex || typeof duplex.write !== 'function' || typeof duplex.on !== 'function') {
+      throw new TypeError('Invalid transport stream: expected a Duplex stream');
+    }
+    if (duplex.destroyed) {
+      throw new SocketDestroyedError('Cannot attach destroyed transport stream');
+    }
+    if (duplex instanceof WebRtcDataChannelStream && (duplex.privacyMode !== this.privacyMode ||
+        !this.requireHandshakeSignature || (this.privacyMode === 'strict' && !this.requireEphemeralKey))) {
+      duplex.destroy();
+      throw new Error('WebRTC stream does not satisfy the node Privacy Shield preset');
+    }
+    if (isQuicDuplex(duplex) && (this.privacyMode === 'local' ||
+        (this.privacyMode === 'strict' && (!this.requireHandshakeSignature || !this.requireEphemeralKey)))) {
+      duplex.destroy();
+      throw new Error('QUIC stream does not satisfy the node Privacy Shield preset');
+    }
+    if (this._closing) {
+      try { duplex.destroy(); } catch {}
+      throw new Error('Cannot attach transport stream: node is closing');
+    }
+    if (this._socketMeta.has(duplex)) {
+      return duplex;
+    }
+
+    const direction = opts && opts.direction === 'outbound' ? 'outbound' : 'inbound';
+    const endpoint = (opts && opts.endpoint) || {
+      transport: 'duplex',
+      ...(duplex.relayMeta ? { relay: true, streamId: duplex.relayMeta.streamId } : {})
+    };
+    const meta = this._setupSocket(duplex, { direction, endpoint });
+
+    if (direction === 'inbound') {
+      const hsTimeout = (opts && typeof opts.handshakeTimeoutMs === 'number' && Number.isFinite(opts.handshakeTimeoutMs) && opts.handshakeTimeoutMs > 0)
+        ? opts.handshakeTimeoutMs
+        : this.handshakeTimeoutMs;
+      meta.inboundAuthTimer = setTimeout(() => {
+        if (meta.handshakeState !== 'ESTABLISHED' && !duplex.destroyed && !meta.closed) {
+          this._failSocket(duplex, new HandshakeTimeoutError(`Inbound handshake timed out after ${hsTimeout}ms`));
+        }
+      }, hsTimeout);
+      if (typeof meta.inboundAuthTimer.unref === 'function') {
+        meta.inboundAuthTimer.unref();
+      }
+    }
+
+    return duplex;
+  }
+
+  _setPrivacyMode(mode) {
+    const changed = this.privacyMode !== mode;
+    this.privacyMode = mode;
+    if (this.browserWasmWorker && this.browserWasmWorker.privacyMode !== mode) this.browserWasmWorker.close?.();
+    for (const socket of this._sockets) {
+      if ((socket instanceof WebRtcDataChannelStream && socket.privacyMode !== mode) ||
+          (changed && isQuicDuplex(socket))) socket.destroy();
+    }
+  }
+
+  /**
+   * Connects to a remote TCP, local IPC, or pre-established Duplex stream peer endpoint
+   * and attaches the framed wire parser.
+   * @param {{ host?: string, port?: number, ipcPath?: string, stream?: import('node:stream').Duplex, connectTimeoutMs?: number } | string} endpoint
    * @param {object} [options]
-   * @returns {Promise<net.Socket>}
+   * @returns {Promise<net.Socket | import('node:stream').Duplex>}
    */
   connect(endpoint, options = {}) {
     if (this._closing) {
@@ -660,6 +1066,25 @@ class P2PNode extends EventEmitter {
     const normalized = typeof endpoint === 'string' ? { ipcPath: endpoint } : endpoint;
     if (!normalized || typeof normalized !== 'object') {
       return Promise.reject(new TypeError('Invalid endpoint: must be an object or IPC path string'));
+    }
+
+    const prebuiltStream = normalized.stream !== undefined && normalized.stream !== null
+      ? normalized.stream
+      : (options && options.stream ? options.stream : null);
+    if (prebuiltStream) {
+      try {
+        const attached = this.attachTransportStream(prebuiltStream, {
+          direction: 'outbound',
+          endpoint: normalized.endpoint || {
+            transport: 'duplex',
+            ...(normalized.relayToken ? { relay: true } : {}),
+            ...(prebuiltStream.relayMeta ? { relay: true, streamId: prebuiltStream.relayMeta.streamId } : {})
+          }
+        });
+        return Promise.resolve(attached);
+      } catch (err) {
+        return Promise.reject(err);
+      }
     }
 
     let connectOpts;
@@ -899,6 +1324,13 @@ class P2PNode extends EventEmitter {
     if (buf.length === 0) {
       return;
     }
+
+    const downloadCheck = this._consumeBandwidth('download', buf.length, socket, meta);
+    if (!downloadCheck.allowed) {
+      this._failSocket(socket, downloadCheck.error);
+      return;
+    }
+    this._recordRouterTransfer(meta.peerId, { bytesDown: buf.length });
 
     const parser = meta.parser;
     parser.chunks.push(buf);
@@ -1306,6 +1738,49 @@ class P2PNode extends EventEmitter {
     return stream;
   }
 
+  _consumeBandwidth(direction, bytes, socket = null, meta = null) {
+    const limiter = this.bandwidthLimiter;
+    if (!limiter) {
+      return { allowed: true };
+    }
+    const canCheck = typeof limiter.canConsumeBandwidth === 'function'
+      ? limiter.canConsumeBandwidth(direction, bytes)
+      : true;
+    const res = canCheck && typeof limiter.consumeBandwidth === 'function'
+      ? limiter.consumeBandwidth(direction, bytes)
+      : { allowed: canCheck, waitMs: 0 };
+    if (!canCheck || (res && res.allowed === false)) {
+      const waitMs = (res && typeof res.waitMs === 'number') ? res.waitMs : 0;
+      const err = new BandwidthLimitError(
+        `${direction === 'upload' ? 'Upload' : 'Download'} bandwidth limit exceeded (${bytes} bytes)`,
+        { direction, bytes, waitMs }
+      );
+      this.emit('bandwidthExceeded', {
+        direction,
+        bytes,
+        waitMs,
+        socket,
+        peerId: meta ? meta.peerId : null
+      });
+      return { allowed: false, error: err };
+    }
+    return { allowed: true };
+  }
+
+  _recordRouterTransfer(peerId, stats) {
+    if (!peerId || !this.router || typeof this.router.recordPeerTransfer !== 'function') {
+      return;
+    }
+    if (this.router.peerTable && !this.router.peerTable.has(peerId)) {
+      return;
+    }
+    try {
+      this.router.recordPeerTransfer(peerId, stats);
+    } catch {
+      // Ignore unregistered peer metrics errors
+    }
+  }
+
   _writeFrame(socket, payload, format) {
     return new Promise((resolve, reject) => {
       if (!socket || socket.destroyed || !socket.writable) {
@@ -1319,6 +1794,16 @@ class P2PNode extends EventEmitter {
       } catch (err) {
         reject(err);
         return;
+      }
+
+      const meta = this._socketMeta.get(socket);
+      const uploadCheck = this._consumeBandwidth('upload', frame.length, socket, meta);
+      if (!uploadCheck.allowed) {
+        reject(uploadCheck.error);
+        return;
+      }
+      if (meta && meta.peerId) {
+        this._recordRouterTransfer(meta.peerId, { bytesUp: frame.length });
       }
 
       try {
@@ -1445,6 +1930,10 @@ class P2PNode extends EventEmitter {
     });
 
     if (!meta.localEphemeralX25519 || !msg.ephemeralX25519PublicKey) {
+      if (this.requireEphemeralKey) {
+        if (Buffer.isBuffer(staticDerived)) staticDerived.fill(0);
+        throw new Error('Missing ephemeral X25519 key: forward secrecy required');
+      }
       return staticDerived;
     }
 
@@ -2448,12 +2937,16 @@ class P2PNode extends EventEmitter {
       }
     };
 
-    if (!shard || typeof shard !== 'object' || typeof shard.shardId !== 'string' || !shard.shardId || typeof shard.taskCode !== 'string' || !shard.taskCode) {
+    const browserJob = Boolean(this.browserWasmWorker);
+    if (!shard || typeof shard !== 'object' || typeof shard.shardId !== 'string' || !shard.shardId ||
+        (browserJob
+          ? this.browserWasmWorker.privacyMode !== this.privacyMode || typeof shard.wasmKernel !== 'string' || shard.taskCode !== undefined
+          : typeof shard.taskCode !== 'string' || !shard.taskCode || shard.wasmKernel !== undefined)) {
       await sendReply('SHARD_REJECTED', {
         shardId: shard && shard.shardId ? shard.shardId : null,
         requestId,
         reason: 'INVALID_SHARD',
-        error: 'Invalid shard payload: shardId and taskCode are required',
+        error: browserJob ? 'Browser worker accepts only WASM kernel jobs' : 'Invalid shard payload: shardId and taskCode are required',
         workerId: this.nodeId
       });
       return;
@@ -2471,7 +2964,7 @@ class P2PNode extends EventEmitter {
             requestId,
             reason: (gate && gate.loadShedState) || 'LOAD_SHEDDING',
             loadShedState: gate ? gate.loadShedState : 'LOAD_SHEDDING',
-            telemetry: gate ? gate.telemetry : undefined,
+            telemetry: browserJob ? this.router.getPublicTelemetry?.() : gate?.telemetry,
             error: `Worker load-shedding active (${(gate && gate.loadShedState) || 'LOAD_SHEDDING'})`,
             workerId: this.nodeId
           });
@@ -2504,7 +2997,7 @@ class P2PNode extends EventEmitter {
     }
 
     // Optional M4 static AST validation
-    if (typeof sandbox.validateTaskCode === 'function') {
+    if (!browserJob && typeof sandbox.validateTaskCode === 'function') {
       const validation = sandbox.validateTaskCode(shard.taskCode);
       if (!validation || validation.valid !== true) {
         await sendReply('SHARD_REJECTED', {
@@ -2520,7 +3013,25 @@ class P2PNode extends EventEmitter {
 
     let execResult;
     try {
-      if (typeof sandbox.executeIsolatedShardAsync === 'function') {
+      if (browserJob) {
+        const controller = new AbortController();
+        const disconnect = () => controller.abort();
+        const cancel = (evt) => {
+          if (evt.socket === socket && evt.shardId === shard.shardId) controller.abort();
+        };
+        socket.once('close', disconnect);
+        this.on('cancelShard', cancel);
+        try {
+          const timeoutMs = Math.min(30000, this.shardTimeoutMs,
+            Number.isInteger(payload.timeoutMs) && payload.timeoutMs > 0 ? payload.timeoutMs : Infinity);
+          execResult = await this.browserWasmWorker.execute(shard.wasmKernel, shard.args, {
+            timeoutMs: Math.max(1, Math.floor(timeoutMs)), signal: controller.signal
+          });
+        } finally {
+          socket.off('close', disconnect);
+          this.off('cancelShard', cancel);
+        }
+      } else if (typeof sandbox.executeIsolatedShardAsync === 'function') {
         const execOptions = {};
         const localMaxTimeout = this.shardTimeoutMs || DEFAULT_SHARD_TIMEOUT_MS;
         const localMaxMem = (sandbox && sandbox.maxMemoryMb) || 128;
@@ -2664,8 +3175,10 @@ class P2PNode extends EventEmitter {
     if (this._closing) {
       throw new Error('Cannot dispatch shard: node is closing');
     }
-    if (!shard || typeof shard !== 'object' || typeof shard.shardId !== 'string' || !shard.shardId || typeof shard.taskCode !== 'string' || !shard.taskCode) {
-      throw new TypeError('Invalid shard: must be an object with non-empty shardId and taskCode');
+    if (!shard || typeof shard !== 'object' || typeof shard.shardId !== 'string' || !shard.shardId ||
+        !(typeof shard.taskCode === 'string' && shard.taskCode ||
+          typeof shard.wasmKernel === 'string' && shard.wasmKernel)) {
+      throw new TypeError('Invalid shard: expected shardId and either taskCode or wasmKernel');
     }
 
     const resolved = this._resolvePeerTarget(peerIdOrSocket);
@@ -2739,6 +3252,42 @@ class P2PNode extends EventEmitter {
   }
 
   /**
+   * Starts opt-in site-local UDP multicast LAN discovery (balanced mode only, never port 5353).
+   * @param {object} [options]
+   * @returns {Promise<{ address: string, port: number }>}
+   */
+  async startLanDiscovery(options = {}) {
+    const privacyMode = (options && options.privacyMode) || this.privacyMode || 'balanced';
+    if (!this.lanDiscovery) {
+      this.lanDiscovery = new LanDiscovery({
+        privacyMode,
+        nodeId: this.nodeId,
+        publicKey: this.crypto.publicKey,
+        identityPublicKey: this.crypto.identityPublicKeyHex,
+        listenPort: this.port || 0,
+        crypto: this.crypto,
+        ...(options || {})
+      });
+      this.lanDiscovery.on('peerDiscovered', (peer) => {
+        this.emit('lanPeerDiscovered', peer);
+      });
+    } else if (this.port && !this.lanDiscovery.listenPort) {
+      this.lanDiscovery.listenPort = this.port;
+    }
+    return this.lanDiscovery.start(options);
+  }
+
+  /**
+   * Stops LAN multicast discovery if running.
+   * @returns {Promise<void>}
+   */
+  async stopLanDiscovery() {
+    if (this.lanDiscovery) {
+      await this.lanDiscovery.stop();
+    }
+  }
+
+  /**
    * Gracefully shuts down the P2P server, destroys all active sockets, clears pending timers,
    * and resolves once all handles are closed cleanly.
    * @returns {Promise<void>}
@@ -2751,6 +3300,7 @@ class P2PNode extends EventEmitter {
     this._closing = true;
 
     this._closePromise = (async () => {
+      await this.stopLanDiscovery();
       // If listen() is currently in progress, wait for it to settle so we don't leak a binding server
       if (this._listeningPromise) {
         try {
@@ -2871,7 +3421,9 @@ class P2PNode extends EventEmitter {
 module.exports = {
   P2PNode,
   P2PStream,
+  LanDiscovery,
   MultiplexError,
+  BandwidthLimitError,
   SecurityError,
   STREAM_FRAME_TAG,
   STREAM_FLAG_DATA,
@@ -2879,6 +3431,8 @@ module.exports = {
   STREAM_FLAG_RST,
   STREAM_FLAG_MSG,
   STREAM_FLAG_WINDOW_UPDATE,
+  DEFAULT_LAN_MULTICAST_ADDR,
+  DEFAULT_LAN_MULTICAST_PORT,
   FrameTooLargeError,
   SocketDestroyedError,
   AlreadyListeningError,

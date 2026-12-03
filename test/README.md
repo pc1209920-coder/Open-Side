@@ -6,9 +6,9 @@ High-altitude verification index and test harness documentation for the Open-Sid
 
 - **Test Framework**: Native Node.js test runner (`node:test`, `node:assert`).
 - **Dependencies**: **Zero** (no external frameworks like Jest, Mocha, or Chai required).
-- **Total Assertions**: **466 passing tests** across **42 test suites**.
-- **Execution Speed**: ~25 seconds for the entire comprehensive suite.
-- **Engines Supported**: Node.js `>= 18.0.0` (tested on Node 18, 20, 22).
+- **Total Assertions**: **307 passing tests** across **40 test suites**.
+- **Execution Speed**: ~40 seconds parallel (`npm test`), ~52 seconds sequential (`npm run test:ci`).
+- **Engines Supported**: Node.js `>= 18.0.0` (verified on Node `v26.13.1`; CI matrix covers Node `18`, `20`, `22`, `24`).
 
 ---
 
@@ -32,13 +32,21 @@ High-altitude verification index and test harness documentation for the Open-Sid
 | `phase1_refinements.test.js`| Core Subsystems | Hardened edge cases across crypto, routing, sandbox, and ledger modules. |
 | `phase2_features.test.js` | Protocol Extensions | Elastic worker pooling (<5ms dispatch), binary framing, and drop-in AI HTTP gateway endpoints. |
 | `regression_a1_microtask.test.js`| `src/sandbox.js` | Regression verification: microtask promises (`Promise.resolve().then(...)`) cannot escape VM timeouts or hang the host process. |
+| `crypto_hardening.test.js` | `src/crypto.js` | Adversarial cryptographic hardening: ECDH/X25519 key checks, PoC signature verification, and anti-replay bounds. |
+| `net_hardening.test.js` | `src/node.js`, `src/dht.js`, `src/transport/*` | Transport hardening: pre-auth frame limits, CSWSH Origin checks, STUN/NAT fail-closed bounds, and invite verification. |
+| `sandbox_hardening.test.js`| `src/sandbox.js`, `src/wasm.js`, `src/router.js` | AST bypass defenses, frozen iterator prototypes, WASM memory section limits, and consensus key collision defenses. |
+| `product_ui_invite.test.js`| `src/ui.js`, `src/daemon.js`, `src/config.js` | Privacy Shield presets, OS AppData paths, loopback UI security, daemon IPC, and CLI `doctor`/`info`/`invite`. |
+| `scs002_core.test.js` | `src/index.js`, `src/router.js`, `src/config.js` | SCS-002 thermal/power/game-mode/schedule probes, `ledger.json` persistence, 2-of-3 quorum + endgame cancel, and `submitDAG()`. |
+| `relay_gossip.test.js` | `src/transport/relay.js`, `src/gossip.js`, `src/node.js`, `src/ledger.js` | Blinded `Duplex` relay tunneling, bandwidth limits, `LanDiscovery` (`239.255.79.83:41234`), `CapabilityGossip`, and `ledger.transfer()`. |
+| `wasi_mcp_gateway.test.js` | `src/wasm.js`, `src/mcp.js`, `src/gateway.js` | Lazy WASI Preview 1 (`_start()` + `openside_alloc`/`openside_exec`), cancellation, MCP JSON-RPC 2.0 (`stdio` + HTTP), `/v1/responses`, and loopback `--upstream`. |
+| `product_cli_ui.test.js` | `bin/open-side.js`, `src/ui.js`, `src/index.js` | All 7 SCS-002 CLI commands (`run`, `peers`, `ledger`, `bench`, `relay`, `mcp`, `service`), `up` wiring, and upgraded Control Center UI. |
 
 ---
 
 ## Test Execution Commands
 
 ```sh
-# Run all 466 tests across all 16 test suites
+# Run all 307 tests across 40 suites
 npm test
 
 # Run all tests sequentially with concurrency=1 (useful for CI and resource-constrained environments)

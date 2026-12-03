@@ -1,7 +1,11 @@
 const crypto = require('node:crypto');
 const EventEmitter = require('node:events');
+const fs = require('node:fs');
+const { execFile } = require('node:child_process');
+const { monitorEventLoopDelay } = require('node:perf_hooks');
 const { CheckpointManager } = require('./checkpoint');
 const { canonicalize } = require('./sandbox');
+const { normalizeGuardrails, isWithinSchedule } = require('./config');
 
 function canonicalJson(obj, seen = new WeakSet()) {
   if (obj === undefined) return undefined;
@@ -77,8 +81,39 @@ const DEFAULT_MAX_QUEUE_SIZE = 1000;
 const DEFAULT_MAX_RETRIES = 3;
 const DEFAULT_MAX_QUEUE_TIME_MS = 60000;
 const DEFAULT_TELEMETRY_CACHE_TTL_MS = 10;
+const DEFAULT_HOST_PROBE_CACHE_TTL_MS = 7500;
+const DEFAULT_HOST_PROBE_TIMEOUT_MS = 500;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 5000;
 const DEFAULT_DEAD_PEER_TIMEOUT_MS = 15000;
+
+function mergeGuardrailConfigs(base = {}, override = {}) {
+  const b = base && typeof base === 'object' ? base : {};
+  const o = override && typeof override === 'object' ? override : {};
+  return {
+    ...b,
+    ...o,
+    schedule: { ...(b.schedule || {}), ...(o.schedule || {}) },
+    thermal: { ...(b.thermal || {}), ...(o.thermal || {}) },
+    power: { ...(b.power || {}), ...(o.power || {}) },
+    gameMode: { ...(b.gameMode || {}), ...(o.gameMode || {}) }
+  };
+}
+
+function execFileProbe(file, args, timeoutMs = DEFAULT_HOST_PROBE_TIMEOUT_MS) {
+  return new Promise((resolve) => {
+    try {
+      execFile(file, args, { timeout: timeoutMs, windowsHide: true, maxBuffer: 256 * 1024 }, (err, stdout) => {
+        if (err) {
+          resolve(null);
+          return;
+        }
+        resolve(typeof stdout === 'string' ? stdout : String(stdout || ''));
+      });
+    } catch {
+      resolve(null);
+    }
+  });
+}
 
 function readTickValue(val) {
   if (val === undefined) {
@@ -149,8 +184,14 @@ class GridRouter extends EventEmitter {
     super();
     const opts = options && typeof options === 'object' ? options : {};
     this.localNodeId = localNodeId;
-    this.maxCpuThreshold = opts.maxCpuThreshold !== undefined ? opts.maxCpuThreshold : DEFAULT_MAX_CPU_THRESHOLD;
-    this.minFreeMemRatio = opts.minFreeMemRatio !== undefined ? opts.minFreeMemRatio : DEFAULT_MIN_FREE_MEM_RATIO;
+    const rawGuardrails = opts.guardrails && typeof opts.guardrails === 'object' ? opts.guardrails : {};
+    this.guardrails = normalizeGuardrails(mergeGuardrailConfigs(rawGuardrails, {
+      ...(opts.maxCpuThreshold !== undefined ? { maxCpuThreshold: opts.maxCpuThreshold } : {}),
+      ...(opts.minFreeMemRatio !== undefined ? { minFreeMemRatio: opts.minFreeMemRatio } : {}),
+      ...(opts.maxConcurrentShards !== undefined ? { maxConcurrentShards: opts.maxConcurrentShards } : {})
+    }));
+    this.maxCpuThreshold = opts.maxCpuThreshold !== undefined ? opts.maxCpuThreshold : this.guardrails.maxCpuThreshold;
+    this.minFreeMemRatio = opts.minFreeMemRatio !== undefined ? opts.minFreeMemRatio : this.guardrails.minFreeMemRatio;
     this.minFreeMemBytes = opts.minFreeMemBytes !== undefined ? opts.minFreeMemBytes : 0;
     this.cpuHysteresisMargin = opts.cpuHysteresisMargin !== undefined ? opts.cpuHysteresisMargin : DEFAULT_CPU_HYSTERESIS_MARGIN;
     this.memHysteresisMargin = opts.memHysteresisMargin !== undefined ? opts.memHysteresisMargin : DEFAULT_MEM_HYSTERESIS_MARGIN;
@@ -234,8 +275,14 @@ class GridRouter extends EventEmitter {
       throw new RangeError('Invalid defaultMaxConcurrentShards: must be a positive safe integer');
     }
 
-    this.maxUploadBytesPerSec = opts.maxUploadBytesPerSec !== undefined ? opts.maxUploadBytesPerSec : Infinity;
-    this.maxDownloadBytesPerSec = opts.maxDownloadBytesPerSec !== undefined ? opts.maxDownloadBytesPerSec : Infinity;
+    const derivedUploadBps = this.guardrails.maxUploadKbps > 0
+      ? Math.max(1, Math.round((this.guardrails.maxUploadKbps * 1000) / 8))
+      : Infinity;
+    const derivedDownloadBps = this.guardrails.maxDownloadKbps > 0
+      ? Math.max(1, Math.round((this.guardrails.maxDownloadKbps * 1000) / 8))
+      : Infinity;
+    this.maxUploadBytesPerSec = opts.maxUploadBytesPerSec !== undefined ? opts.maxUploadBytesPerSec : derivedUploadBps;
+    this.maxDownloadBytesPerSec = opts.maxDownloadBytesPerSec !== undefined ? opts.maxDownloadBytesPerSec : derivedDownloadBps;
     for (const [k, v] of [['maxUploadBytesPerSec', this.maxUploadBytesPerSec], ['maxDownloadBytesPerSec', this.maxDownloadBytesPerSec]]) {
       if (typeof v !== 'number' || Number.isNaN(v) || v <= 0) {
         throw new RangeError(`Invalid ${k}: must be a positive number or Infinity`);
@@ -244,6 +291,46 @@ class GridRouter extends EventEmitter {
 
     this._onHeartbeatPing = typeof opts.onHeartbeatPing === 'function' ? opts.onHeartbeatPing : null;
     this._heartbeatTimer = null;
+
+    this.hostProbeCacheTtlMs = opts.hostProbeCacheTtlMs !== undefined
+      ? opts.hostProbeCacheTtlMs
+      : DEFAULT_HOST_PROBE_CACHE_TTL_MS;
+    if (typeof this.hostProbeCacheTtlMs !== 'number' || !Number.isFinite(this.hostProbeCacheTtlMs) || this.hostProbeCacheTtlMs < 0) {
+      throw new RangeError('Invalid hostProbeCacheTtlMs: must be a non-negative finite number');
+    }
+    this.hostProbeTimeoutMs = opts.hostProbeTimeoutMs !== undefined
+      ? opts.hostProbeTimeoutMs
+      : DEFAULT_HOST_PROBE_TIMEOUT_MS;
+    if (typeof this.hostProbeTimeoutMs !== 'number' || !Number.isFinite(this.hostProbeTimeoutMs) || this.hostProbeTimeoutMs <= 0) {
+      throw new RangeError('Invalid hostProbeTimeoutMs: must be a positive finite number');
+    }
+    this._probeProvider = typeof opts.probeProvider === 'function' ? opts.probeProvider : null;
+    this._enableHostProbes = opts.enableHostProbes !== undefined
+      ? Boolean(opts.enableHostProbes)
+      : (!this._osProvider || Boolean(this._probeProvider));
+    this._hostProbeCache = {
+      sampledAt: null,
+      inFlight: null,
+      data: {
+        tempC: null,
+        onBattery: null,
+        batteryPct: null,
+        gpuUtilRatio: null,
+        watchlistMatch: null,
+        userIdleSec: null,
+        isUserIdle: null,
+        eventLoopDelayMs: null
+      }
+    };
+    this._eldHistogram = null;
+    if (this.guardrails.gameMode.enabled && opts.enableEventLoopMonitor !== false && typeof monitorEventLoopDelay === 'function') {
+      try {
+        this._eldHistogram = monitorEventLoopDelay({ resolution: 20 });
+        this._eldHistogram.enable();
+      } catch {
+        this._eldHistogram = null;
+      }
+    }
 
     this.peerTable = new Map();
     this.taskQueue = [];
@@ -645,12 +732,420 @@ class GridRouter extends EventEmitter {
   }
 
   /**
-   * Fail-closed admission gate for an incoming shard on this worker node.
+   * Updates guardrails at runtime, syncing CPU/memory thresholds, bandwidth token-bucket rates,
+   * and game-mode event-loop delay monitoring.
+   * @param {object} [nextGuardrails]
+   * @returns {object}
+   */
+  updateGuardrails(nextGuardrails = {}) {
+    const merged = mergeGuardrailConfigs(this.guardrails, nextGuardrails);
+    const normalized = normalizeGuardrails(merged);
+    this.guardrails = normalized;
+    this.maxCpuThreshold = normalized.maxCpuThreshold;
+    this.minFreeMemRatio = normalized.minFreeMemRatio;
+
+    const uploadBps = normalized.maxUploadKbps > 0
+      ? Math.max(1, Math.round((normalized.maxUploadKbps * 1000) / 8))
+      : Infinity;
+    const downloadBps = normalized.maxDownloadKbps > 0
+      ? Math.max(1, Math.round((normalized.maxDownloadKbps * 1000) / 8))
+      : Infinity;
+
+    this.maxUploadBytesPerSec = uploadBps;
+    this.maxDownloadBytesPerSec = downloadBps;
+    for (const [dir, rate] of [['upload', uploadBps], ['download', downloadBps]]) {
+      const b = this._bandwidthBuckets[dir];
+      b.rate = rate;
+      b.capacity = Number.isFinite(rate) ? rate : Infinity;
+      b.tokens = Number.isFinite(rate) ? Math.min(b.tokens, rate) : Infinity;
+      b.lastRefillAt = this._now();
+    }
+
+    if (normalized.gameMode.enabled) {
+      if (!this._eldHistogram && typeof monitorEventLoopDelay === 'function') {
+        try {
+          this._eldHistogram = monitorEventLoopDelay({ resolution: 10 });
+          this._eldHistogram.enable();
+        } catch {
+          this._eldHistogram = null;
+        }
+      }
+    } else if (this._eldHistogram) {
+      try { this._eldHistogram.disable(); } catch {}
+      this._eldHistogram = null;
+    }
+
+    this._cachedTelemetry = null;
+    this._cachedAt = null;
+    this.emit('guardrailsUpdated', normalized);
+    return normalized;
+  }
+
+  /**
+   * Returns current measured event-loop delay in milliseconds (above sampling resolution).
+   * @returns {number}
+   */
+  getEventLoopDelayMs() {
+    const cached = this._hostProbeCache && this._hostProbeCache.data
+      ? this._hostProbeCache.data.eventLoopDelayMs
+      : null;
+    if (typeof cached === 'number' && Number.isFinite(cached) && cached >= 0) {
+      return cached;
+    }
+    if (!this._eldHistogram || this._eldHistogram.count === 0) {
+      return 0;
+    }
+    const rawMeanMs = Number(this._eldHistogram.mean) / 1e6;
+    if (!Number.isFinite(rawMeanMs)) return 0;
+    return Math.max(0, Number((rawMeanMs - 10).toFixed(2)));
+  }
+
+  async _probeThermalAsync(timeoutMs) {
+    if (process.platform === 'linux') {
+      try {
+        const zones = await fs.promises.readdir('/sys/class/thermal');
+        let maxC = null;
+        for (const z of zones) {
+          if (!z.startsWith('thermal_zone')) continue;
+          try {
+            const raw = await fs.promises.readFile(`/sys/class/thermal/${z}/temp`, 'utf8');
+            const val = Number(String(raw).trim());
+            if (Number.isFinite(val) && val > 0) {
+              const c = val > 1000 ? val / 1000 : val;
+              if (c > 0 && c < 150 && (maxC === null || c > maxC)) maxC = c;
+            }
+          } catch {}
+        }
+        return maxC;
+      } catch {
+        return null;
+      }
+    }
+    if (process.platform === 'win32') {
+      const out = await execFileProbe(
+        'wmic',
+        ['/namespace:\\\\root\\wmi', 'PATH', 'MSAcpi_ThermalZoneTemperature', 'get', 'CurrentTemperature'],
+        timeoutMs
+      );
+      if (!out) return null;
+      const nums = out.match(/\b\d{3,5}\b/g);
+      if (!nums) return null;
+      let maxC = null;
+      for (const n of nums) {
+        const tenthsKelvin = Number(n);
+        if (Number.isFinite(tenthsKelvin) && tenthsKelvin > 2000 && tenthsKelvin < 4500) {
+          const c = (tenthsKelvin / 10) - 273.15;
+          if (maxC === null || c > maxC) maxC = Number(c.toFixed(1));
+        }
+      }
+      return maxC;
+    }
+    return null;
+  }
+
+  async _probePowerAsync(timeoutMs) {
+    if (process.platform === 'linux') {
+      try {
+        const supplies = await fs.promises.readdir('/sys/class/power_supply');
+        const bats = supplies.filter((s) => s.startsWith('BAT'));
+        if (bats.length === 0) return { onBattery: false, batteryPct: 100 };
+        let onBattery = false;
+        let minPct = null;
+        for (const bat of bats) {
+          try {
+            const status = (await fs.promises.readFile(`/sys/class/power_supply/${bat}/status`, 'utf8')).trim().toLowerCase();
+            if (status === 'discharging') onBattery = true;
+            const cap = Number((await fs.promises.readFile(`/sys/class/power_supply/${bat}/capacity`, 'utf8')).trim());
+            if (Number.isFinite(cap) && cap >= 0 && cap <= 100) {
+              minPct = minPct === null ? cap : Math.min(minPct, cap);
+            }
+          } catch {}
+        }
+        return { onBattery, batteryPct: minPct };
+      } catch {
+        return { onBattery: null, batteryPct: null };
+      }
+    }
+    if (process.platform === 'darwin') {
+      const out = await execFileProbe('pmset', ['-g', 'batt'], timeoutMs);
+      if (!out) return { onBattery: null, batteryPct: null };
+      const onBattery = /Battery Power/i.test(out);
+      const pctMatch = out.match(/(\d{1,3})%/);
+      const batteryPct = pctMatch ? Math.min(100, Math.max(0, Number(pctMatch[1]))) : null;
+      return { onBattery, batteryPct };
+    }
+    if (process.platform === 'win32') {
+      const out = await execFileProbe(
+        'wmic',
+        ['path', 'Win32_Battery', 'get', 'BatteryStatus,EstimatedChargeRemaining'],
+        timeoutMs
+      );
+      if (!out) return { onBattery: null, batteryPct: null };
+      const lines = out.split(/\r?\n/).map((l) => l.trim()).filter((l) => /^\d+\s+\d+$/.test(l));
+      if (lines.length === 0) return { onBattery: false, batteryPct: 100 };
+      let onBattery = false;
+      let minPct = null;
+      for (const line of lines) {
+        const parts = line.split(/\s+/).map(Number);
+        if (parts[0] === 1) onBattery = true;
+        if (Number.isFinite(parts[1]) && parts[1] >= 0 && parts[1] <= 100) {
+          minPct = minPct === null ? parts[1] : Math.min(minPct, parts[1]);
+        }
+      }
+      return { onBattery, batteryPct: minPct };
+    }
+    return { onBattery: null, batteryPct: null };
+  }
+
+  async _probeGpuAsync(timeoutMs) {
+    const out = await execFileProbe(
+      'nvidia-smi',
+      ['--query-gpu=utilization.gpu', '--format=csv,noheader,nounits'],
+      timeoutMs
+    );
+    if (!out) return null;
+    const vals = out
+      .split(/\r?\n/)
+      .map((s) => Number(s.trim()))
+      .filter((n) => Number.isFinite(n) && n >= 0 && n <= 100);
+    if (vals.length === 0) return null;
+    return Number((Math.max(...vals) / 100).toFixed(3));
+  }
+
+  async _probeWatchlistAsync(timeoutMs) {
+    const watchlist = (this.guardrails && this.guardrails.gameMode && Array.isArray(this.guardrails.gameMode.processWatchlist))
+      ? this.guardrails.gameMode.processWatchlist
+      : [];
+    if (watchlist.length === 0) return null;
+    const out = process.platform === 'win32'
+      ? await execFileProbe('tasklist', ['/FO', 'CSV', '/NH'], timeoutMs)
+      : await execFileProbe('ps', ['-A', '-o', 'comm='], timeoutMs);
+    if (!out) return null;
+    const lowerOut = out.toLowerCase();
+    for (const proc of watchlist) {
+      const needle = String(proc).trim().toLowerCase();
+      if (needle && lowerOut.includes(needle)) {
+        return proc;
+      }
+    }
+    return null;
+  }
+
+  async _probeUserIdleAsync(timeoutMs) {
+    if (process.platform === 'darwin') {
+      const out = await execFileProbe('ioreg', ['-c', 'IOHIDSystem'], timeoutMs);
+      if (out) {
+        const match = out.match(/"HIDIdleTime"\s*=\s*(\d+)/);
+        if (match) {
+          return Number((Number(match[1]) / 1e9).toFixed(2));
+        }
+      }
+    } else if (process.platform === 'linux') {
+      const out = await execFileProbe('xprintidle', [], timeoutMs);
+      if (out && /^\d+/.test(out.trim())) {
+        return Number((Number(out.trim()) / 1000).toFixed(2));
+      }
+    }
+    return null;
+  }
+
+  _applyProbeResult(rawData) {
+    const d = rawData && typeof rawData === 'object' ? rawData : {};
+    this._hostProbeCache.data = {
+      tempC: (typeof d.tempC === 'number' && Number.isFinite(d.tempC)) ? d.tempC : null,
+      onBattery: typeof d.onBattery === 'boolean' ? d.onBattery : null,
+      batteryPct: (typeof d.batteryPct === 'number' && Number.isFinite(d.batteryPct)) ? d.batteryPct : null,
+      gpuUtilRatio: (typeof d.gpuUtilRatio === 'number' && Number.isFinite(d.gpuUtilRatio)) ? d.gpuUtilRatio : null,
+      watchlistMatch: (typeof d.watchlistMatch === 'string' && d.watchlistMatch) ? d.watchlistMatch : null,
+      userIdleSec: (typeof d.userIdleSec === 'number' && Number.isFinite(d.userIdleSec)) ? d.userIdleSec : null,
+      isUserIdle: typeof d.isUserIdle === 'boolean' ? d.isUserIdle : null,
+      eventLoopDelayMs: (typeof d.eventLoopDelayMs === 'number' && Number.isFinite(d.eventLoopDelayMs)) ? d.eventLoopDelayMs : null
+    };
+    this._hostProbeCache.sampledAt = this._cacheNow();
+  }
+
+  /**
+   * Refreshes cached OS thermal, power, GPU, process watchlist, and idle probes asynchronously (bounded by 500ms timeout).
    * @param {{ forceRefresh?: boolean }} [options]
+   * @returns {Promise<object>}
+   */
+  async refreshHostProbes(options = {}) {
+    const force = Boolean(options && options.forceRefresh);
+    const cacheNow = this._cacheNow();
+    if (
+      !force &&
+      this.hostProbeCacheTtlMs > 0 &&
+      this._hostProbeCache.sampledAt !== null &&
+      (cacheNow - this._hostProbeCache.sampledAt) >= 0 &&
+      (cacheNow - this._hostProbeCache.sampledAt) < this.hostProbeCacheTtlMs
+    ) {
+      return { ...this._hostProbeCache.data };
+    }
+
+    if (this._hostProbeCache.inFlight) {
+      return this._hostProbeCache.inFlight;
+    }
+
+    const runPromise = (async () => {
+      try {
+        if (this._probeProvider) {
+          const custom = await this._probeProvider();
+          this._applyProbeResult(custom);
+        } else {
+          const tMs = this.hostProbeTimeoutMs;
+          const [tempC, power, gpuUtilRatio, watchlistMatch, userIdleSec] = await Promise.all([
+            this.guardrails.thermal.enabled ? this._probeThermalAsync(tMs) : Promise.resolve(null),
+            this._probePowerAsync(tMs),
+            this.guardrails.gameMode.enabled ? this._probeGpuAsync(tMs) : Promise.resolve(null),
+            this.guardrails.gameMode.enabled ? this._probeWatchlistAsync(tMs) : Promise.resolve(null),
+            (this.guardrails.schedule.enabled && this.guardrails.schedule.idleOnly)
+              ? this._probeUserIdleAsync(tMs)
+              : Promise.resolve(null)
+          ]);
+          this._applyProbeResult({
+            tempC,
+            onBattery: power ? power.onBattery : null,
+            batteryPct: power ? power.batteryPct : null,
+            gpuUtilRatio,
+            watchlistMatch,
+            userIdleSec,
+            isUserIdle: null,
+            eventLoopDelayMs: null
+          });
+        }
+        if (this._eldHistogram && typeof this._eldHistogram.reset === 'function') {
+          this._eldHistogram.reset();
+        }
+      } catch {
+        // Fail open when OS telemetry probes are unavailable
+        this._hostProbeCache.sampledAt = this._cacheNow();
+      } finally {
+        this._hostProbeCache.inFlight = null;
+      }
+      return { ...this._hostProbeCache.data };
+    })();
+
+    this._hostProbeCache.inFlight = runPromise;
+    return runPromise;
+  }
+
+  _maybeScheduleHostProbeRefresh(options = {}) {
+    const force = Boolean(options && options.forceRefresh);
+    const cacheNow = this._cacheNow();
+    const isFresh = (
+      !force &&
+      this.hostProbeCacheTtlMs > 0 &&
+      this._hostProbeCache.sampledAt !== null &&
+      (cacheNow - this._hostProbeCache.sampledAt) >= 0 &&
+      (cacheNow - this._hostProbeCache.sampledAt) < this.hostProbeCacheTtlMs
+    );
+    if (isFresh) return;
+
+    if (this._probeProvider) {
+      try {
+        const res = this._probeProvider();
+        if (res && typeof res.then === 'function') {
+          if (!this._hostProbeCache.inFlight) {
+            this._hostProbeCache.inFlight = Promise.resolve(res)
+              .then((val) => {
+                this._applyProbeResult(val);
+                return { ...this._hostProbeCache.data };
+              })
+              .catch(() => {
+                this._hostProbeCache.sampledAt = this._cacheNow();
+                return { ...this._hostProbeCache.data };
+              })
+              .finally(() => {
+                this._hostProbeCache.inFlight = null;
+              });
+          }
+        } else {
+          this._applyProbeResult(res);
+        }
+      } catch {
+        this._hostProbeCache.sampledAt = this._cacheNow();
+      }
+      return;
+    }
+
+    if (!this._enableHostProbes) return;
+    if (!this._hostProbeCache.inFlight) {
+      void this.refreshHostProbes({ forceRefresh: force });
+    }
+  }
+
+  getHostProbeTelemetry(options = {}) {
+    this._maybeScheduleHostProbeRefresh(options);
+    return {
+      ...this._hostProbeCache.data,
+      eventLoopDelayMs: this.getEventLoopDelayMs()
+    };
+  }
+
+  _evaluateHostGuardrails(telemetry, options = {}) {
+    const probes = this.getHostProbeTelemetry(options);
+    const g = this.guardrails || normalizeGuardrails();
+
+    if (g.schedule && g.schedule.enabled) {
+      const nowDate = options && options.nowDate instanceof Date ? options.nowDate : new Date(this._now());
+      if (!isWithinSchedule(g.schedule, nowDate)) {
+        return { accepted: false, loadShedState: 'OUTSIDE_SCHEDULE', probes };
+      }
+      if (g.schedule.idleOnly) {
+        const minIdleSec = options && typeof options.minIdleSec === 'number' ? options.minIdleSec : 30;
+        const hasIdleProbe = probes.isUserIdle !== null || probes.userIdleSec !== null;
+        const userActiveByProbe = probes.isUserIdle === false || (probes.userIdleSec !== null && probes.userIdleSec < minIdleSec);
+        const userActiveByHeuristic = !hasIdleProbe && (
+          g.gameMode && g.gameMode.enabled &&
+          probes.eventLoopDelayMs > g.gameMode.maxEventLoopDelayMs
+        );
+        if (userActiveByProbe || userActiveByHeuristic) {
+          return { accepted: false, loadShedState: 'SCHEDULE_USER_ACTIVE', probes };
+        }
+      }
+    }
+
+    if (g.power) {
+      if (probes.onBattery === true) {
+        if (g.power.pauseOnBattery) {
+          return { accepted: false, loadShedState: 'POWER_ON_BATTERY', probes };
+        }
+        if (probes.batteryPct !== null && probes.batteryPct < g.power.minBatteryPct) {
+          return { accepted: false, loadShedState: 'BATTERY_LOW', probes };
+        }
+      }
+    }
+
+    if (g.thermal && g.thermal.enabled && probes.tempC !== null) {
+      if (probes.tempC > g.thermal.maxTempC) {
+        return { accepted: false, loadShedState: 'THERMAL_THROTTLED', probes };
+      }
+    }
+
+    if (g.gameMode && g.gameMode.enabled) {
+      if (probes.watchlistMatch) {
+        return { accepted: false, loadShedState: 'GAME_MODE_ACTIVE', probes };
+      }
+      if (probes.gpuUtilRatio !== null && probes.gpuUtilRatio > g.gameMode.maxGpuUtilRatio) {
+        return { accepted: false, loadShedState: 'GPU_BUSY', probes };
+      }
+      if (probes.eventLoopDelayMs !== null && probes.eventLoopDelayMs > g.gameMode.maxEventLoopDelayMs) {
+        return { accepted: false, loadShedState: 'EVENT_LOOP_LAG', probes };
+      }
+    }
+
+    return { accepted: true, loadShedState: telemetry.loadShedState, probes };
+  }
+
+  /**
+   * Fail-closed admission gate for an incoming shard on this worker node.
+   * Checks hardware CPU/memory, schedule (+ idleOnly), thermal, battery/power, and game-mode gates.
+   * @param {{ forceRefresh?: boolean, nowDate?: Date }} [options]
    * @returns {{ accepted: boolean, action: string, loadShedState: string, telemetry: object }}
    */
   canAcceptShard(options) {
-    const telemetry = this.getHardwareTelemetry(options);
+    const opts = options && typeof options === 'object' ? options : {};
+    const telemetry = this.getHardwareTelemetry(opts);
     if (!telemetry.standbyReady) {
       return {
         accepted: false,
@@ -659,6 +1154,21 @@ class GridRouter extends EventEmitter {
         telemetry
       };
     }
+
+    const gate = this._evaluateHostGuardrails(telemetry, opts);
+    if (!gate.accepted) {
+      return {
+        accepted: false,
+        action: 'REJECT_OR_PAUSE',
+        loadShedState: gate.loadShedState,
+        telemetry: {
+          ...telemetry,
+          standbyReady: false,
+          loadShedState: gate.loadShedState
+        }
+      };
+    }
+
     return {
       accepted: true,
       action: 'ACCEPT',
@@ -669,28 +1179,46 @@ class GridRouter extends EventEmitter {
 
   /**
    * Privacy-preserving quantized telemetry for external peers.
-   * Never exposes exact cpuCount, totalMemBytes, freeMemBytes, or raw load values.
+   * Never exposes exact cpuCount, totalMemBytes, freeMemBytes, raw load, temperatures, battery %, or process lists.
    * @param {{ forceRefresh?: boolean }} [options]
-   * @returns {{ standbyReady: boolean, tier: string, loadBucket: string, memBucket: string, loadShedState: string }}
+   * @returns {{ standbyReady: boolean, tier: string, loadBucket: string, memBucket: string, thermalBucket: string, powerBucket: string, loadShedState: string }}
    */
   getPublicTelemetry(options = {}) {
     const t = this.getHardwareTelemetry(options);
+    const gate = t.standbyReady ? this._evaluateHostGuardrails(t, options) : { accepted: false, loadShedState: t.loadShedState, probes: this.getHostProbeTelemetry(options) };
+    const effectiveReady = Boolean(t.standbyReady && gate.accepted);
+    const effectiveState = effectiveReady ? t.loadShedState : gate.loadShedState;
+    const probes = gate.probes || {};
+
     const loadBucket = !t.telemetryValid
       ? 'UNKNOWN'
       : (t.cpuLoad <= 0.15 ? 'LOW' : (t.cpuLoad <= this.maxCpuThreshold ? 'MEDIUM' : 'HIGH'));
     const memBucket = !t.telemetryValid
       ? 'UNKNOWN'
       : (t.freeMemRatio >= 0.25 ? 'HIGH' : (t.freeMemRatio >= this.minFreeMemRatio ? 'MEDIUM' : 'LOW'));
-    const tier = !t.standbyReady
+
+    const maxTempC = (this.guardrails && this.guardrails.thermal && this.guardrails.thermal.maxTempC) || 80;
+    const thermalBucket = (probes.tempC === null || probes.tempC === undefined || !Number.isFinite(probes.tempC))
+      ? 'UNKNOWN'
+      : (probes.tempC > maxTempC ? 'HOT' : (probes.tempC >= maxTempC - 15 ? 'WARM' : 'COOL'));
+
+    const minBat = (this.guardrails && this.guardrails.power && this.guardrails.power.minBatteryPct) || 25;
+    const powerBucket = (probes.onBattery === null || probes.onBattery === undefined)
+      ? 'UNKNOWN'
+      : (!probes.onBattery ? 'AC' : (probes.batteryPct !== null && probes.batteryPct < minBat ? 'BATTERY_LOW' : 'BATTERY_OK'));
+
+    const tier = !effectiveReady
       ? 'TIER_3'
       : (loadBucket === 'LOW' && memBucket === 'HIGH' ? 'TIER_1' : 'TIER_2');
 
     return {
-      standbyReady: Boolean(t.standbyReady),
+      standbyReady: effectiveReady,
       tier,
       loadBucket,
       memBucket,
-      loadShedState: t.loadShedState
+      thermalBucket,
+      powerBucket,
+      loadShedState: effectiveState
     };
   }
 
@@ -929,6 +1457,17 @@ class GridRouter extends EventEmitter {
   }
 
   /**
+   * Stops event-loop delay monitor and heartbeat timer cleanly.
+   */
+  close() {
+    this.stopHeartbeatMonitor();
+    if (this._eldHistogram) {
+      try { this._eldHistogram.disable(); } catch {}
+      this._eldHistogram = null;
+    }
+  }
+
+  /**
    * Records a heartbeat pong received from a peer, updating its lastSeen timestamp
    * and optionally refreshing telemetry.
    * @param {string} peerNodeId
@@ -1049,17 +1588,26 @@ class GridRouter extends EventEmitter {
    * Returns [] when no eligible standby peers exist or count <= 0.
    * @param {string} taskHash
    * @param {number} [count=1]
+   * @param {{ excludedPeerIds?: Set<string>|string[], targetPeerId?: string }} [options]
    */
-  selectOptimalNodes(taskHash, count = 1) {
+  selectOptimalNodes(taskHash, count = 1, options = {}) {
     if (typeof count !== 'number' || !Number.isFinite(count) || count <= 0) {
       return [];
     }
+
+    const opts = options && typeof options === 'object' ? options : {};
+    const excluded = opts.excludedPeerIds instanceof Set
+      ? opts.excludedPeerIds
+      : (Array.isArray(opts.excludedPeerIds) && opts.excludedPeerIds.length > 0 ? new Set(opts.excludedPeerIds) : null);
+    const targetPeerId = typeof opts.targetPeerId === 'string' && opts.targetPeerId ? opts.targetPeerId : null;
 
     const hashSeed = typeof taskHash === 'string' ? taskHash : String(taskHash || '');
     const snapshot = Array.from(this.peerTable.values());
 
     const activeNodes = snapshot.filter((p) => {
       if (!p || p.standbyReady !== true || p.disconnected === true || p.unchoked === false) return false;
+      if (excluded && excluded.has(p.nodeId)) return false;
+      if (targetPeerId && p.nodeId !== targetPeerId) return false;
       if (p.cpuLoad !== undefined && (!Number.isFinite(p.cpuLoad) || p.cpuLoad < 0 || p.cpuLoad > this.maxCpuThreshold)) return false;
       if (p.freeMemRatio !== undefined && (!Number.isFinite(p.freeMemRatio) || p.freeMemRatio < this.minFreeMemRatio || p.freeMemRatio > 1)) return false;
       if (this.minFreeMemBytes > 0 && p.freeMemBytes !== undefined && (!Number.isFinite(p.freeMemBytes) || p.freeMemBytes < this.minFreeMemBytes)) return false;
@@ -1115,6 +1663,101 @@ class GridRouter extends EventEmitter {
     });
 
     return activeNodes.slice(0, Math.floor(count));
+  }
+
+  /**
+   * Scores placement of a DAG stage on a candidate peer using split-cost estimation
+   * (RTT + transfer bytes vs compute capacity/reputation) and CheckpointManager locality.
+   * Returns -Infinity when the peer is ineligible.
+   * @param {object} stage
+   * @param {object} peer
+   * @returns {number}
+   */
+  scoreStagePlacement(stage, peer) {
+    if (!stage || typeof stage !== 'object') {
+      throw new TypeError('Invalid stage: must be a non-null object');
+    }
+    if (!peer || typeof peer !== 'object' || typeof peer.nodeId !== 'string' || !peer.nodeId) {
+      throw new TypeError('Invalid peer: must be an object with non-empty nodeId');
+    }
+
+    if (peer.standbyReady === false || peer.disconnected === true || peer.unchoked === false) {
+      return -Infinity;
+    }
+    if (peer.cpuLoad !== undefined && (!Number.isFinite(peer.cpuLoad) || peer.cpuLoad < 0 || peer.cpuLoad > this.maxCpuThreshold)) {
+      return -Infinity;
+    }
+    if (peer.freeMemRatio !== undefined && (!Number.isFinite(peer.freeMemRatio) || peer.freeMemRatio < this.minFreeMemRatio || peer.freeMemRatio > 1)) {
+      return -Infinity;
+    }
+    if ((peer.activeShards || 0) >= (peer.maxConcurrentShards || this.defaultMaxConcurrentShards)) {
+      return -Infinity;
+    }
+    if ((stage.runtime === 'wasi' || stage.wasi === true) && peer.capabilities && peer.capabilities.wasi === false) {
+      return -Infinity;
+    }
+
+    const repScore = typeof peer.reputationScore === 'number' && Number.isFinite(peer.reputationScore)
+      ? peer.reputationScore
+      : 0.8;
+    const capScore = typeof peer.capacityScore === 'number' && Number.isFinite(peer.capacityScore)
+      ? peer.capacityScore
+      : 100;
+    const latencyMs = typeof peer.latencyMs === 'number' && Number.isFinite(peer.latencyMs)
+      ? Math.max(0, peer.latencyMs)
+      : 20;
+
+    let estimatedBytes = 0;
+    if (typeof stage.estimatedBytes === 'number' && Number.isFinite(stage.estimatedBytes) && stage.estimatedBytes >= 0) {
+      estimatedBytes = stage.estimatedBytes;
+    } else if (stage.inputData !== undefined) {
+      try {
+        estimatedBytes = Buffer.byteLength(JSON.stringify(stage.inputData), 'utf8');
+      } catch {
+        estimatedBytes = 1024;
+      }
+    }
+
+    let localityHits = 0;
+    const checkpointKeys = [];
+    if (typeof stage.checkpointId === 'string' && stage.checkpointId) checkpointKeys.push(stage.checkpointId);
+    if (typeof stage.shardId === 'string' && stage.shardId) checkpointKeys.push(stage.shardId);
+    if (Array.isArray(stage.checkpointIds)) {
+      for (const id of stage.checkpointIds) {
+        if (typeof id === 'string' && id) checkpointKeys.push(id);
+      }
+    }
+    if (Array.isArray(stage.dependsOn)) {
+      for (const dep of stage.dependsOn) {
+        if (typeof dep === 'string' && dep) checkpointKeys.push(dep);
+      }
+    }
+
+    const peerCached = peer.cachedCheckpoints instanceof Set
+      ? peer.cachedCheckpoints
+      : new Set(Array.isArray(peer.cachedCheckpoints) ? peer.cachedCheckpoints : []);
+
+    for (const cpKey of checkpointKeys) {
+      if (peerCached.has(cpKey)) {
+        localityHits += 1;
+      } else if (peer.nodeId === this.localNodeId && this.checkpoints && typeof this.checkpoints.getLatestCheckpoint === 'function') {
+        if (this.checkpoints.getLatestCheckpoint(cpKey)) {
+          localityHits += 1;
+        }
+      }
+    }
+
+    if (typeof stage.model === 'string' && stage.model && Array.isArray(peer.models) && peer.models.includes(stage.model)) {
+      localityHits += 1;
+    }
+
+    const localityBonus = Math.min(150, localityHits * 50);
+    const effectiveTransferBytes = localityHits > 0 ? Math.floor(estimatedBytes * 0.25) : estimatedBytes;
+    const splitTransferCost = (latencyMs * 0.5) + (effectiveTransferBytes / 65536) * (1 + latencyMs / 100);
+    const congestionPenalty = (peer.activeShards || 0) * 15;
+
+    const score = (repScore * 100) + Math.min(100, capScore * 0.25) + localityBonus - splitTransferCost - congestionPenalty;
+    return Number(score.toFixed(4));
   }
 
   _refillBucket(direction) {
@@ -1538,7 +2181,10 @@ class GridRouter extends EventEmitter {
     }
 
     this.pruneExpiredQueue();
-    const candidates = this.selectOptimalNodes(shard.shardId, 1);
+    const candidates = this.selectOptimalNodes(shard.shardId, 1, {
+      excludedPeerIds: opts.excludedPeerIds || shard.excludedPeerIds,
+      targetPeerId: opts.targetPeerId || shard.preferredPeerId
+    });
 
     if (candidates.length === 0) {
       const reason = this.peerTable.size === 0 ? 'FAIL_CLOSED_NO_NODES' : 'ALL_PEERS_BUSY_OR_SHEDDING';
@@ -1660,7 +2306,10 @@ class GridRouter extends EventEmitter {
 
     while (this.taskQueue.length > 0) {
       const nextShard = this.taskQueue[0];
-      const candidates = this.selectOptimalNodes(nextShard.shardId, 1);
+      const candidates = this.selectOptimalNodes(nextShard.shardId, 1, {
+        excludedPeerIds: nextShard.excludedPeerIds,
+        targetPeerId: nextShard.preferredPeerId
+      });
       if (candidates.length === 0) {
         break;
       }
@@ -1866,7 +2515,9 @@ class GridRouter extends EventEmitter {
       }
     }
 
-    const majorityNeeded = Math.floor(effectiveExecutions.length / 2) + 1;
+    const minimumVotes = opts.minimumVotes ?? 1;
+    if (!Number.isSafeInteger(minimumVotes) || minimumVotes < 1) throw new RangeError('minimumVotes must be a positive integer');
+    const majorityNeeded = Math.max(Math.floor(effectiveExecutions.length / 2) + 1, minimumVotes);
     if (maxCount < majorityNeeded) {
       throw new Error(`Consensus failed: largest agreement (${maxCount}/${effectiveExecutions.length}) did not meet majority (${majorityNeeded})`);
     }

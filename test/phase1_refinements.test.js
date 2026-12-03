@@ -1,5 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert');
+const crypto = require('node:crypto');
 const { MeshCryptoEngine } = require('../src/crypto');
 const { GridRouter } = require('../src/router');
 const { StandbySandbox } = require('../src/sandbox');
@@ -179,14 +180,16 @@ test('Phase 1.4: ProofOfComputeLedger refinements', () => {
 
   // allowSelfSettle netting and settledCount
   const selfEngine = new MeshCryptoEngine();
+  const selfHmacSecret = crypto.randomBytes(32);
   ledger.createAccount(selfEngine.nodeId, 50);
-  const selfSig = selfEngine.signProofOfCompute('self-shard-1', [42]);
+  const selfSig = selfEngine.signProofOfCompute('self-shard-1', [42], selfHmacSecret);
   const selfRes = ledger.verifyAndSettle({
     requesterId: selfEngine.nodeId,
     workerId: selfEngine.nodeId,
     shardId: 'self-shard-1',
     resultData: [42],
     proofOfCompute: selfSig,
+    hmacSecret: selfHmacSecret,
     executionMetrics: { executionTimeMs: 10, inputSize: 1 },
     workerPublicKey: selfEngine.publicKey,
     allowSelfSettle: true

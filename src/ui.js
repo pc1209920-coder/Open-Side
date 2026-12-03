@@ -57,6 +57,57 @@ function timingSafeTokenEqual(provided, expected) {
   return crypto.timingSafeEqual(a, b);
 }
 
+function mergeGuardrailConfigs(base = {}, override = {}) {
+  const b = base && typeof base === 'object' ? base : {};
+  const o = override && typeof override === 'object' ? override : {};
+  return {
+    ...b,
+    ...o,
+    schedule: { ...(b.schedule || {}), ...(o.schedule || {}) },
+    thermal: { ...(b.thermal || {}), ...(o.thermal || {}) },
+    power: { ...(b.power || {}), ...(o.power || {}) },
+    gameMode: { ...(b.gameMode || {}), ...(o.gameMode || {}) }
+  };
+}
+
+function tryLoadCapabilities(sea, gateway) {
+  let caps = {};
+  try {
+    const { ComputeSea } = require('./index');
+    if (ComputeSea && typeof ComputeSea.getCapabilities === 'function') {
+      caps = ComputeSea.getCapabilities();
+    }
+  } catch {}
+  let mcp = Boolean(caps.mcp);
+  if (!mcp) {
+    try {
+      const mcpMod = require('./mcp');
+      mcp = Boolean(mcpMod && typeof mcpMod.OpenSideMcpServer === 'function');
+    } catch {
+      mcp = false;
+    }
+  }
+  let wasi = Boolean(caps.wasi);
+  if (!wasi) {
+    try {
+      const wasmMod = require('./wasm');
+      wasi = Boolean(wasmMod && typeof wasmMod.isWasiAvailable === 'function' && wasmMod.isWasiAvailable());
+    } catch {
+      wasi = false;
+    }
+  }
+  return {
+    ...caps,
+    wasi,
+    mcp,
+    gateway: Boolean(caps.gateway || gateway),
+    gatewayActive: Boolean(gateway && gateway.server && gateway.server.listening),
+    dag: Boolean(caps.dag || (sea && typeof sea.submitDAG === 'function')),
+    quorum: Boolean(caps.quorum || (sea && sea.router && typeof sea.router.evaluateConsensus === 'function')),
+    relay: Boolean(caps.relay)
+  };
+}
+
 /**
  * Zero-dependency Local Web Control Center (uTorrent-Web-inspired) over node:http + SSE.
  * Bound strictly to loopback (127.0.0.1) with Host/Origin pinning and per-session CSPRNG token auth.
@@ -82,6 +133,8 @@ class OpenSideUI {
       ? opts.sessionToken
       : crypto.randomBytes(24).toString('hex');
     this.dataDir = opts.dataDir || null;
+    this.gateway = opts.gateway || null;
+    this.relayServer = opts.relayServer || null;
     this.sseIntervalMs = typeof opts.sseIntervalMs === 'number' && opts.sseIntervalMs >= 100
       ? opts.sseIntervalMs
       : 1000;
@@ -133,7 +186,9 @@ class OpenSideUI {
     attach('resumed', () => this._recordActivity('control', 'Compute sharing resumed'));
     attach('killed', () => this._recordActivity('control', 'Emergency kill switch activated'));
     attach('privacyPresetChanged', ({ preset }) => this._recordActivity('privacy', `Privacy Shield switched to ${preset}`));
+    attach('guardrailsUpdated', () => this._recordActivity('guardrails', 'Guardrails configuration updated'));
     attach('meshJoined', (info) => this._recordActivity('mesh', `Joined mesh ${info?.meshId || 'peer'}`, info || {}));
+    attach('peerDiscovered', (info) => this._recordActivity('discovery', `Discovered LAN peer ${String(info?.nodeId || '').slice(0, 12)}`, info || {}));
   }
 
   _unbindSeaEvents() {
@@ -191,7 +246,11 @@ class OpenSideUI {
         });
       } else {
         const listenPort = typeof target === 'number' ? target : this.port;
-        srv.listen(listenPort, host, () => {
+        const listenHost = typeof host === 'string' && host ? host : this.host;
+        if (listenHost !== '127.0.0.1' && listenHost !== '::1' && listenHost !== 'localhost') {
+          return reject(new RangeError('OpenSideUI must bind strictly to a loopback host (127.0.0.1, ::1, or localhost)'));
+        }
+        srv.listen(listenPort, listenHost, () => {
           srv.removeListener('error', onListenErr);
           srv.on('error', () => {});
           this.server = srv;
@@ -269,14 +328,18 @@ class OpenSideUI {
   _isAllowedHostHeader(req) {
     const hostHdr = req.headers && req.headers.host;
     if (!hostHdr) return true; // unix socket / node http.request without explicit Host
-    const lower = String(hostHdr).toLowerCase();
-    if (this.ipcPath) return lower === 'localhost' || lower.startsWith('localhost:') || lower.startsWith('127.0.0.1');
+    const lower = String(hostHdr).toLowerCase().trim();
+    if (this.ipcPath) {
+      return /^(?:localhost|127\.0\.0\.1|\[::1\]|::1)(?::\d{1,5})?$/.test(lower);
+    }
     const allowed = new Set([
       `127.0.0.1:${this.port}`,
       `localhost:${this.port}`,
       `[::1]:${this.port}`,
       '127.0.0.1',
-      'localhost'
+      'localhost',
+      '::1',
+      '[::1]'
     ]);
     return allowed.has(lower);
   }
@@ -390,11 +453,91 @@ class OpenSideUI {
     const statusSnapshot = sea && typeof sea.getStatusSnapshot === 'function' ? sea.getStatusSnapshot() : null;
     const presetId = (sea && sea.privacyPreset) || 'balanced';
     const preset = getPrivacyPreset(presetId);
-    const guardrails = normalizeGuardrails({
+    const guardrails = normalizeGuardrails(mergeGuardrailConfigs({
       maxCpuThreshold: sea?.router?.maxCpuThreshold,
-      minFreeMemRatio: sea?.router?.minFreeMemRatio,
-      ...(sea?.guardrails || {})
-    });
+      minFreeMemRatio: sea?.router?.minFreeMemRatio
+    }, sea?.guardrails || {}));
+
+    const hostProbes = sea?.router && typeof sea.router.getHostProbeTelemetry === 'function'
+      ? sea.router.getHostProbeTelemetry()
+      : null;
+    const eventLoopDelayMs = sea?.router && typeof sea.router.getEventLoopDelayMs === 'function'
+      ? Number(sea.router.getEventLoopDelayMs().toFixed(2))
+      : (hostProbes && typeof hostProbes.eventLoopDelayMs === 'number' ? Number(hostProbes.eventLoopDelayMs.toFixed(2)) : null);
+
+    let quorumWorkloads = 0;
+    let quorumGroupsSettled = 0;
+    let quorumGroupsFailed = 0;
+    let agreementSum = 0;
+    let agreementCount = 0;
+    let lastConsensus = null;
+    if (sea && sea._workloads instanceof Map) {
+      for (const wl of sea._workloads.values()) {
+        if (wl && wl.verifyMode === 'quorum') {
+          quorumWorkloads += 1;
+          if (wl.quorumGroups instanceof Map) {
+            for (const g of wl.quorumGroups.values()) {
+              if (g.consensusSettled && g.consensus) {
+                quorumGroupsSettled += 1;
+                if (typeof g.consensus.agreementRatio === 'number') {
+                  agreementSum += g.consensus.agreementRatio;
+                  agreementCount += 1;
+                }
+                lastConsensus = {
+                  workloadId: wl.id,
+                  agreementRatio: g.consensus.agreementRatio,
+                  consensusPeers: Array.isArray(g.consensus.consensusPeers) ? g.consensus.consensusPeers.length : 0,
+                  dissentingPeers: Array.isArray(g.consensus.dissentingPeers) ? g.consensus.dissentingPeers.length : 0
+                };
+              } else if (wl.settled) {
+                quorumGroupsFailed += 1;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const consensus = {
+      supported: Boolean(sea?.router && typeof sea.router.evaluateConsensus === 'function'),
+      speculativeEndgameSupported: Boolean(sea?.router && typeof sea.router.triggerEndgame === 'function'),
+      quorumWorkloads,
+      quorumGroupsSettled,
+      quorumGroupsFailed,
+      avgAgreementRatio: agreementCount > 0 ? Number((agreementSum / agreementCount).toFixed(3)) : null,
+      lastConsensus
+    };
+
+    const lan = (sea && (sea._lanDiscovery || sea.p2pNode?.lanDiscovery)) || null;
+    const gossip = (sea && sea._capabilityGossip) || null;
+    const relay = this.relayServer || (sea && sea.relayServer) || null;
+    const gossipStatus = gossip && typeof gossip.getStatus === 'function' ? gossip.getStatus() : null;
+    const relayStats = relay && typeof relay.getStats === 'function' ? relay.getStats() : null;
+
+    const discovery = {
+      autoDiscover: Boolean(sea && sea.autoDiscover),
+      lan: {
+        enabled: Boolean(lan && (typeof lan.isEnabled === 'function' ? lan.isEnabled() : true)),
+        active: Boolean(lan && lan.started),
+        multicastAddress: lan ? lan.multicastAddress : null,
+        port: lan ? (lan.boundPort || lan.port) : null,
+        discoveredCount: lan && typeof lan.getDiscoveredPeers === 'function' ? lan.getDiscoveredPeers().length : 0
+      },
+      gossip: gossipStatus || {
+        enabled: false,
+        privacyMode: preset.id,
+        activePeers: 0,
+        attachedStreams: 0
+      },
+      relay: {
+        enabled: Boolean(preset.enableRelay),
+        serverActive: Boolean(relay && relay.server && relay.server.listening),
+        relayId: relay ? relay.relayId : null,
+        stats: relayStats
+      }
+    };
+
+    const capabilities = tryLoadCapabilities(sea, this.gateway);
 
     return {
       version: getPackageVersion(),
@@ -411,14 +554,23 @@ class OpenSideUI {
         summary: p.summary,
         enableDht: p.enableDht,
         enableStun: p.enableStun,
+        enableRelay: p.enableRelay,
         isolatePerRequester: p.isolatePerRequester
       })),
       guardrails,
       telemetry: {
         ...pubTelemetry,
         cpuLoad: typeof rawTelemetry.cpuLoad === 'number' ? Number(rawTelemetry.cpuLoad.toFixed(3)) : 0,
-        freeMemRatio: typeof rawTelemetry.freeMemRatio === 'number' ? Number(rawTelemetry.freeMemRatio.toFixed(3)) : 0
+        freeMemRatio: typeof rawTelemetry.freeMemRatio === 'number' ? Number(rawTelemetry.freeMemRatio.toFixed(3)) : 0,
+        thermalBucket: pubTelemetry.thermalBucket || 'UNKNOWN',
+        powerBucket: pubTelemetry.powerBucket || 'UNKNOWN',
+        loadShedState: pubTelemetry.loadShedState || rawTelemetry.loadShedState || 'UNKNOWN',
+        eventLoopDelayMs
       },
+      hostProbes,
+      consensus,
+      discovery,
+      capabilities,
       sandboxGuarantees: {
         diskAccess: 'BLOCKED',
         networkAccess: 'BLOCKED',
@@ -532,20 +684,28 @@ class OpenSideUI {
 
     if (req.method === 'POST' && pathname === '/api/config/guardrails') {
       const body = await this._readJsonBody(req);
-      const guardrails = normalizeGuardrails({ ...(this.sea.guardrails || {}), ...body });
+      const merged = mergeGuardrailConfigs(this.sea.guardrails || {}, body);
+      const guardrails = normalizeGuardrails(merged);
       if (typeof this.sea.updateGuardrails === 'function') {
         this.sea.updateGuardrails(guardrails);
       } else {
         this.sea.guardrails = guardrails;
         if (this.sea.router) {
-          this.sea.router.maxCpuThreshold = guardrails.maxCpuThreshold;
-          this.sea.router.minFreeMemRatio = guardrails.minFreeMemRatio;
+          if (typeof this.sea.router.updateGuardrails === 'function') {
+            this.sea.router.updateGuardrails(guardrails);
+          } else {
+            this.sea.router.maxCpuThreshold = guardrails.maxCpuThreshold;
+            this.sea.router.minFreeMemRatio = guardrails.minFreeMemRatio;
+          }
         }
       }
       if (this.dataDir) {
         saveConfig({ guardrails }, { dataDir: this.dataDir });
       }
-      this._recordActivity('guardrails', `Updated CPU cap ${(guardrails.maxCpuThreshold * 100).toFixed(0)}% / RAM floor ${(guardrails.minFreeMemRatio * 100).toFixed(0)}%`);
+      this._recordActivity(
+        'guardrails',
+        `Updated guardrails: CPU ${(guardrails.maxCpuThreshold * 100).toFixed(0)}% / RAM ${(guardrails.minFreeMemRatio * 100).toFixed(0)}% / Temp ${guardrails.thermal.maxTempC}C / Bat ${guardrails.power.minBatteryPct}%`
+      );
       return this._sendJson(res, 200, { ok: true, guardrails, state: this.buildStateSnapshot() });
     }
 
@@ -603,8 +763,7 @@ class OpenSideUI {
         : '';
       return { meshId, meshName, uri, descriptor, svg };
     }
-    const uri = `openside://v1/join?mesh=${encodeURIComponent(meshId)}&name=${encodeURIComponent(meshName)}&priv=${encodeURIComponent(this.sea?.privacyPreset || 'balanced')}`;
-    return { meshId, meshName, uri, descriptor: null, svg: '' };
+    throw new Error('Signed invite module unavailable; cannot emit unauthenticated invite');
   }
 
   _renderHtml(authorized) {
@@ -664,9 +823,16 @@ class OpenSideUI {
   .preset small{display:block;color:var(--muted);font-weight:400;margin-top:3px}
   label.row{display:flex;justify-content:space-between;align-items:center;margin:10px 0 4px;color:var(--muted);font-size:13px}
   input[type=range]{width:100%;accent-color:var(--accent)}
-  input[type=text],textarea{width:100%;background:#0a0f1d;border:1px solid var(--line);color:var(--text);padding:9px 11px;border-radius:8px;font-family:ui-monospace,Consolas,monospace;font-size:12px}
+  input[type=text],input[type=number],textarea{width:100%;background:#0a0f1d;border:1px solid var(--line);color:var(--text);padding:9px 11px;border-radius:8px;font-family:ui-monospace,Consolas,monospace;font-size:12px}
+  .subgrid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:10px}
+  .subbox{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:10px}
+  .subbox h3{margin:0 0 6px;font-size:12px;color:#cfe0ff;text-transform:uppercase;letter-spacing:.04em}
+  .chk{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);margin-bottom:6px;cursor:pointer}
+  .mini-row{display:flex;gap:6px;align-items:center;margin-top:4px;font-size:12px;color:var(--muted)}
+  .mini-row input[type=number]{width:74px;padding:4px 6px}
   .badges{display:flex;flex-wrap:wrap;gap:8px}
   .badge{padding:6px 10px;border-radius:8px;background:rgba(34,197,94,.1);border:1px solid rgba(34,197,94,.3);color:#86efac;font-size:12px;font-weight:600}
+  .badge.off{background:rgba(143,165,204,.08);border-color:rgba(143,165,204,.25);color:var(--muted)}
   .feed{max-height:220px;overflow:auto;font-family:ui-monospace,Consolas,monospace;font-size:12px;background:#0a0f1d;border:1px solid var(--line);border-radius:8px;padding:10px}
   .feed-item{padding:4px 0;border-bottom:1px solid rgba(36,50,84,.4)}
   #svgWrap svg{max-width:100%;height:auto;border-radius:8px;margin-top:10px}
@@ -692,6 +858,9 @@ class OpenSideUI {
       <div class="stat"><div class="k">CPU Load</div><div class="v" id="cpuVal">--%</div></div>
       <div class="stat"><div class="k">Free RAM</div><div class="v" id="ramVal">--%</div></div>
       <div class="stat"><div class="k">Credits</div><div class="v" id="balVal">--</div></div>
+      <div class="stat"><div class="k">Thermal</div><div class="v" id="thermVal">--</div></div>
+      <div class="stat"><div class="k">Power</div><div class="v" id="powerVal">--</div></div>
+      <div class="stat"><div class="k">Loop / Gate</div><div class="v" id="loopVal">--</div></div>
     </div>
     <label class="row"><span>Max CPU Ceiling</span><strong id="cpuCapLbl">25%</strong></label>
     <input id="cpuCap" type="range" min="5" max="90" value="25" onchange="saveGuardrails()">
@@ -699,12 +868,63 @@ class OpenSideUI {
     <input id="ramCap" type="range" min="5" max="75" value="10" onchange="saveGuardrails()">
     <label class="row"><span>Upload Cap (Kbps, 0 = unlimited)</span><strong id="upCapLbl">0</strong></label>
     <input id="upCap" type="range" min="0" max="50000" step="250" value="0" onchange="saveGuardrails()">
+    <label class="row"><span>Download Cap (Kbps, 0 = unlimited)</span><strong id="downCapLbl">0</strong></label>
+    <input id="downCap" type="range" min="0" max="50000" step="250" value="0" onchange="saveGuardrails()">
+    <div class="subgrid">
+      <div class="subbox">
+        <h3>Thermal &amp; Power</h3>
+        <label class="chk"><input id="thermEnabled" type="checkbox" checked> Thermal Guardrail</label>
+        <div class="mini-row"><span>Max Temp C</span><input id="thermMaxC" type="number" min="30" max="115" value="80"></div>
+        <label class="chk" style="margin-top:8px"><input id="pauseBattery" type="checkbox"> Pause on Battery</label>
+        <div class="mini-row"><span>Min Battery %</span><input id="minBatPct" type="number" min="5" max="95" value="25"></div>
+      </div>
+      <div class="subbox">
+        <h3>Game Mode &amp; Schedule</h3>
+        <label class="chk"><input id="gameEnabled" type="checkbox" checked> Game Mode Guard</label>
+        <div class="mini-row"><span>Max Loop ms</span><input id="maxLoopMs" type="number" min="5" max="5000" value="50"></div>
+        <div class="mini-row"><span>Max GPU %</span><input id="maxGpuPct" type="number" min="5" max="100" value="30"></div>
+        <input id="watchlistIn" type="text" placeholder="Watchlist: game.exe, obs64.exe" style="margin-top:6px">
+        <label class="chk" style="margin-top:8px"><input id="schedEnabled" type="checkbox"> Quiet Schedule</label>
+        <div class="mini-row"><span>Hrs</span><input id="schedStart" type="number" min="0" max="23" value="22"><span>to</span><input id="schedEnd" type="number" min="0" max="23" value="7"></div>
+        <label class="chk" style="margin-top:4px"><input id="schedIdleOnly" type="checkbox" checked> Idle Only</label>
+      </div>
+    </div>
+    <div style="margin-top:10px;display:flex;justify-content:flex-end">
+      <button class="primary" onclick="saveGuardrails()">Apply Guardrails</button>
+    </div>
   </section>
 
   <section class="card">
     <h2>Privacy Shield &amp; Zero-Trust Sandbox</h2>
     <div id="presetList"></div>
     <div class="badges" id="sandboxBadges"></div>
+  </section>
+
+  <section class="card">
+    <h2>Quorum Consensus &amp; Mesh Discovery <span id="consensusStateLbl" style="font-size:11px;color:var(--muted)"></span></h2>
+    <div class="grid3">
+      <div class="stat"><div class="k">Quorum Settled</div><div class="v" id="qSettledVal">0</div></div>
+      <div class="stat"><div class="k">Avg Agreement</div><div class="v" id="qAgreeVal">--</div></div>
+      <div class="stat"><div class="k">Quorum Failed</div><div class="v" id="qFailVal">0</div></div>
+    </div>
+    <div class="subgrid" style="margin-top:12px">
+      <div class="subbox">
+        <h3>LAN &amp; Gossip Discovery</h3>
+        <div id="lanStatusTxt" style="font-size:12px;color:var(--muted)">LAN: --</div>
+        <div id="gossipStatusTxt" style="font-size:12px;color:var(--muted);margin-top:4px">Gossip: --</div>
+      </div>
+      <div class="subbox">
+        <h3>Blinded Relay Status</h3>
+        <div id="relayStatusTxt" style="font-size:12px;color:var(--muted)">Relay: --</div>
+        <div id="relayDetailTxt" style="font-size:12px;color:var(--muted);margin-top:4px">--</div>
+      </div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Gateway, MCP &amp; WASI Capabilities</h2>
+    <div class="badges" id="capBadges"></div>
+    <p id="capSummary" style="color:var(--muted);font-size:12px;margin:10px 0 0"></p>
   </section>
 
   <section class="card">
@@ -744,6 +964,14 @@ const api = async (path, method = 'GET', body) => {
   return res.json();
 };
 
+function setIfIdle(id, val) {
+  const el = document.getElementById(id);
+  if (el && document.activeElement !== el) {
+    if (el.type === 'checkbox') el.checked = Boolean(val);
+    else el.value = val;
+  }
+}
+
 let currentState = null;
 function render(s) {
   currentState = s;
@@ -760,33 +988,144 @@ function render(s) {
   document.getElementById('ramVal').textContent = Math.round((s.telemetry?.freeMemRatio || 0) * 100) + '%';
   document.getElementById('balVal').textContent = s.ledger?.balance != null ? Number(s.ledger.balance).toFixed(2) : 'N/A';
 
+  const tBucket = s.telemetry?.thermalBucket || 'UNKNOWN';
+  const tempSuffix = s.hostProbes && s.hostProbes.tempC != null ? ' (' + s.hostProbes.tempC + 'C)' : '';
+  document.getElementById('thermVal').textContent = tBucket + tempSuffix;
+
+  const pBucket = s.telemetry?.powerBucket || 'UNKNOWN';
+  const batSuffix = s.hostProbes && s.hostProbes.batteryPct != null ? ' (' + s.hostProbes.batteryPct + '%)' : '';
+  document.getElementById('powerVal').textContent = pBucket + batSuffix;
+
+  const loopMs = s.telemetry?.eventLoopDelayMs != null ? s.telemetry.eventLoopDelayMs + 'ms' : '--';
+  document.getElementById('loopVal').textContent = loopMs + ' · ' + (s.telemetry?.loadShedState || 'NOMINAL');
+
   if (s.guardrails) {
-    document.getElementById('cpuCap').value = Math.round(s.guardrails.maxCpuThreshold * 100);
+    setIfIdle('cpuCap', Math.round(s.guardrails.maxCpuThreshold * 100));
     document.getElementById('cpuCapLbl').textContent = Math.round(s.guardrails.maxCpuThreshold * 100) + '%';
-    document.getElementById('ramCap').value = Math.round(s.guardrails.minFreeMemRatio * 100);
+    setIfIdle('ramCap', Math.round(s.guardrails.minFreeMemRatio * 100));
     document.getElementById('ramCapLbl').textContent = Math.round(s.guardrails.minFreeMemRatio * 100) + '%';
-    document.getElementById('upCap').value = s.guardrails.maxUploadKbps || 0;
+    setIfIdle('upCap', s.guardrails.maxUploadKbps || 0);
     document.getElementById('upCapLbl').textContent = String(s.guardrails.maxUploadKbps || 0);
+    setIfIdle('downCap', s.guardrails.maxDownloadKbps || 0);
+    document.getElementById('downCapLbl').textContent = String(s.guardrails.maxDownloadKbps || 0);
+
+    if (s.guardrails.thermal) {
+      setIfIdle('thermEnabled', s.guardrails.thermal.enabled);
+      setIfIdle('thermMaxC', s.guardrails.thermal.maxTempC);
+    }
+    if (s.guardrails.power) {
+      setIfIdle('pauseBattery', s.guardrails.power.pauseOnBattery);
+      setIfIdle('minBatPct', s.guardrails.power.minBatteryPct);
+    }
+    if (s.guardrails.gameMode) {
+      setIfIdle('gameEnabled', s.guardrails.gameMode.enabled);
+      setIfIdle('maxLoopMs', s.guardrails.gameMode.maxEventLoopDelayMs);
+      setIfIdle('maxGpuPct', Math.round((s.guardrails.gameMode.maxGpuUtilRatio || 0.3) * 100));
+      setIfIdle('watchlistIn', (s.guardrails.gameMode.processWatchlist || []).join(', '));
+    }
+    if (s.guardrails.schedule) {
+      setIfIdle('schedEnabled', s.guardrails.schedule.enabled);
+      setIfIdle('schedStart', s.guardrails.schedule.startHour);
+      setIfIdle('schedEnd', s.guardrails.schedule.endHour);
+      setIfIdle('schedIdleOnly', s.guardrails.schedule.idleOnly);
+    }
   }
 
+  const cons = s.consensus || {};
+  document.getElementById('qSettledVal').textContent = String(cons.quorumGroupsSettled || 0);
+  document.getElementById('qAgreeVal').textContent = cons.avgAgreementRatio != null ? Math.round(cons.avgAgreementRatio * 100) + '%' : '--';
+  document.getElementById('qFailVal').textContent = String(cons.quorumGroupsFailed || 0);
+  document.getElementById('consensusStateLbl').textContent = cons.supported
+    ? ('Endgame: ' + (cons.speculativeEndgameSupported ? 'READY' : 'OFF') + ' · Workloads: ' + (cons.quorumWorkloads || 0))
+    : 'Unavailable';
+
+  const disc = s.discovery || {};
+  const lan = disc.lan || {};
+  const gsp = disc.gossip || {};
+  const rly = disc.relay || {};
+  document.getElementById('lanStatusTxt').textContent =
+    'LAN: ' + (lan.active ? 'ACTIVE' : 'OFF') + (lan.multicastAddress ? ' (' + lan.multicastAddress + ':' + (lan.port || 0) + ')' : '') + ' · Discovered: ' + (lan.discoveredCount || 0);
+  document.getElementById('gossipStatusTxt').textContent =
+    'Gossip: ' + (gsp.enabled ? 'ACTIVE' : 'OFF') + ' (' + (gsp.privacyMode || s.privacyPreset) + ') · Peers: ' + (gsp.activePeers || 0);
+  document.getElementById('relayStatusTxt').textContent =
+    'Relay Policy: ' + (rly.enabled ? 'ALLOWED' : 'BLOCKED') + ' · Server: ' + (rly.serverActive ? 'LISTENING' : 'STANDBY');
+  document.getElementById('relayDetailTxt').textContent =
+    rly.relayId ? ('Relay ID: ' + String(rly.relayId).slice(0, 16) + '...') : 'No local relay server bound';
+
+  const caps = s.capabilities || {};
+  const capBox = document.getElementById('capBadges');
+  capBox.replaceChildren();
+  const capItems = [
+    ['Gateway', caps.gateway],
+    ['MCP', caps.mcp],
+    ['WASI', caps.wasi],
+    ['WASM', caps.wasm],
+    ['DAG', caps.dag],
+    ['Quorum', caps.quorum],
+    ['Relay', caps.relay],
+    ['P2P', caps.p2p],
+    ['Ledger', caps.ledger],
+    ['DHT', caps.dht],
+    ['NAT', caps.nat]
+  ];
+  for (const [name, enabled] of capItems) {
+    const sp = document.createElement('span');
+    sp.className = 'badge' + (enabled ? '' : ' off');
+    sp.textContent = name + ': ' + (enabled ? 'ON' : 'OFF');
+    capBox.appendChild(sp);
+  }
+  document.getElementById('capSummary').textContent =
+    'Gateway active: ' + (caps.gatewayActive ? 'YES' : 'STANDBY') + ' · WASI Preview 1: ' + (caps.wasi ? 'AVAILABLE' : 'UNAVAILABLE');
+
   const pList = document.getElementById('presetList');
-  pList.innerHTML = (s.presets || []).map(p =>
-    '<button class="preset ' + (p.id === s.privacyPreset ? 'active' : '') + '" onclick="setPreset(\\'' + p.id + '\\')">' +
-    p.label + '<small>' + p.summary + '</small></button>'
-  ).join('');
+  pList.replaceChildren();
+  for (const p of (s.presets || [])) {
+    const btn = document.createElement('button');
+    btn.className = 'preset' + (p.id === s.privacyPreset ? ' active' : '');
+    btn.onclick = () => setPreset(p.id);
+    btn.appendChild(document.createTextNode(String(p.label || p.id || '')));
+    const sm = document.createElement('small');
+    sm.textContent = String(p.summary || '');
+    btn.appendChild(sm);
+    pList.appendChild(btn);
+  }
 
   const sb = s.sandboxGuarantees || {};
-  document.getElementById('sandboxBadges').innerHTML = [
+  const badgeBox = document.getElementById('sandboxBadges');
+  badgeBox.replaceChildren();
+  for (const label of [
     'Disk: ' + sb.diskAccess,
     'Net: ' + sb.networkAccess,
     'Env: ' + sb.envAndProcess,
     'Heap Cap: ' + sb.memoryCapMb + ' MB'
-  ].map(t => '<span class="badge">' + t + '</span>').join('');
+  ]) {
+    const span = document.createElement('span');
+    span.className = 'badge';
+    span.textContent = label;
+    badgeBox.appendChild(span);
+  }
 
   document.getElementById('peerCountLbl').textContent = (s.peers?.length || 0) + ' peer(s) · ' + (s.workloads?.completed || 0) + ' completed';
-  document.getElementById('feedBox').innerHTML = (s.activity || []).map(a =>
-    '<div class="feed-item">[' + a.ts.slice(11, 19) + '] <b>' + a.kind + '</b> ' + a.message + '</div>'
-  ).join('') || '<div class="feed-item">Idle — waiting for mesh activity...</div>';
+  const feedBox = document.getElementById('feedBox');
+  feedBox.replaceChildren();
+  const acts = s.activity || [];
+  if (!acts.length) {
+    const empty = document.createElement('div');
+    empty.className = 'feed-item';
+    empty.textContent = 'Idle — waiting for mesh activity...';
+    feedBox.appendChild(empty);
+  } else {
+    for (const a of acts) {
+      const row = document.createElement('div');
+      row.className = 'feed-item';
+      row.appendChild(document.createTextNode('[' + String(a.ts || '').slice(11, 19) + '] '));
+      const b = document.createElement('b');
+      b.textContent = String(a.kind || '');
+      row.appendChild(b);
+      row.appendChild(document.createTextNode(' ' + String(a.message || '')));
+      feedBox.appendChild(row);
+    }
+  }
 }
 
 async function togglePause() {
@@ -802,7 +1141,39 @@ async function saveGuardrails() {
   const maxCpuThreshold = Number(document.getElementById('cpuCap').value) / 100;
   const minFreeMemRatio = Number(document.getElementById('ramCap').value) / 100;
   const maxUploadKbps = Number(document.getElementById('upCap').value);
-  await api('/api/config/guardrails', 'POST', { maxCpuThreshold, minFreeMemRatio, maxUploadKbps });
+  const maxDownloadKbps = Number(document.getElementById('downCap').value);
+  const thermal = {
+    enabled: Boolean(document.getElementById('thermEnabled').checked),
+    maxTempC: Number(document.getElementById('thermMaxC').value)
+  };
+  const power = {
+    pauseOnBattery: Boolean(document.getElementById('pauseBattery').checked),
+    minBatteryPct: Number(document.getElementById('minBatPct').value)
+  };
+  const watchlistRaw = String(document.getElementById('watchlistIn').value || '');
+  const processWatchlist = watchlistRaw.split(',').map((x) => x.trim()).filter(Boolean);
+  const gameMode = {
+    enabled: Boolean(document.getElementById('gameEnabled').checked),
+    maxEventLoopDelayMs: Number(document.getElementById('maxLoopMs').value),
+    maxGpuUtilRatio: Number(document.getElementById('maxGpuPct').value) / 100,
+    processWatchlist
+  };
+  const schedule = {
+    enabled: Boolean(document.getElementById('schedEnabled').checked),
+    startHour: Number(document.getElementById('schedStart').value),
+    endHour: Number(document.getElementById('schedEnd').value),
+    idleOnly: Boolean(document.getElementById('schedIdleOnly').checked)
+  };
+  await api('/api/config/guardrails', 'POST', {
+    maxCpuThreshold,
+    minFreeMemRatio,
+    maxUploadKbps,
+    maxDownloadKbps,
+    thermal,
+    power,
+    gameMode,
+    schedule
+  });
 }
 async function createInvite() {
   const meshName = document.getElementById('meshName').value || 'Open-Side Mesh';

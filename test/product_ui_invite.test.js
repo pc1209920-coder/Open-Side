@@ -146,6 +146,9 @@ test('ComputeSea: option forwarding, isolated cancelWorkload, pause/resume & inv
 
 test('OpenSideUI: loopback binding, token/Origin/Host security, SSE & controls', async () => {
   assert.throws(() => new OpenSideUI({ host: '0.0.0.0' }), RangeError);
+  const badListenUi = new OpenSideUI({ sea: new ComputeSea({ enableP2P: false, handleSignals: false }) });
+  await assert.rejects(() => badListenUi.listen(0, '0.0.0.0'), RangeError);
+  await badListenUi.close();
 
   const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'openside-ui-'));
   const sea = new ComputeSea({
@@ -175,6 +178,13 @@ test('OpenSideUI: loopback binding, token/Origin/Host security, SSE & controls',
       Authorization: `Bearer ${ui.sessionToken}`
     });
     assert.strictEqual(badOrigin.statusCode, 403);
+
+    // Spoofed Host header rejected (403)
+    const badHost = await httpCall(info.port, '/api/state', 'GET', null, {
+      Host: '127.0.0.1.attacker.com',
+      Authorization: `Bearer ${ui.sessionToken}`
+    });
+    assert.strictEqual(badHost.statusCode, 403);
 
     // Authorized state read
     const stateRes = await httpCall(info.port, '/api/state', 'GET', null, {

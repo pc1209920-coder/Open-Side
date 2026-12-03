@@ -1,0 +1,52 @@
+name: Release Open-Side
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Verify, Pack & Publish GitHub Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Enforce zero dependencies and syntax checks
+        run: |
+          npm run verify:deps
+          npm run check
+          npm run test:types
+
+      - name: Run full test suites
+        run: |
+          npm test
+          npm run test:ci
+
+      - name: Pack deterministic release tarball and SHA-256 checksum
+        run: |
+          TARBALL=$(npm pack --silent)
+          sha256sum "$TARBALL" > "${TARBALL}.sha256"
+          echo "RELEASE_TARBALL=$TARBALL" >> "$GITHUB_ENV"
+          echo "RELEASE_SHA256=${TARBALL}.sha256" >> "$GITHUB_ENV"
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            "$RELEASE_TARBALL" \
+            "$RELEASE_SHA256" \
+            --title "Open-Side ${GITHUB_REF_NAME} (Single Compute Sea SCS-002)" \
+            --notes-file CHANGELOG.md \
+            --verify-tag

@@ -7,8 +7,11 @@ const os = require('node:os');
 const fs = require('node:fs');
 const path = require('node:path');
 const EventEmitter = require('node:events');
-const { ComputeSea } = require('./index');
 const { MeshCryptoEngine } = require('./crypto');
+
+function getComputeSeaClass() {
+  return require('./index').ComputeSea;
+}
 const { StandbySandbox } = require('./sandbox');
 const { OpenSideGateway } = require('./gateway');
 const { resolveStatePaths, ensureStateDir } = require('./config');
@@ -246,7 +249,8 @@ class OpenSideDaemon extends EventEmitter {
 
       // Initialize coordinator ComputeSea & HTTP Gateway if enabled
       if (this.options.enableGateway) {
-        this.sea = new ComputeSea({
+        const ComputeSeaClass = getComputeSeaClass();
+        this.sea = new ComputeSeaClass({
           nodeId: this.options.coordinatorId || `daemon-coord-${process.pid}`,
           enableLedger: true,
           initialBalance: this.options.initialBalance !== undefined ? this.options.initialBalance : 10000,

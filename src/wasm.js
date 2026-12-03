@@ -12,6 +12,349 @@ const DEFAULT_MAX_PAGES = 256; // 16 MB max default memory
 const MAX_ALLOWED_PAGES = 65536; // 4 GB spec ceiling for 32-bit WebAssembly
 const DEFAULT_MAX_EXECUTION_MS = 2000;
 const DEFAULT_MAX_CACHE_ENTRIES = 100;
+const DEFAULT_MAX_WASI_OUTPUT_BYTES = 4 * 1024 * 1024; // 4 MB stdout/stderr cap
+const VALID_WASM_MODES = new Set(['raw', 'wasi-preview1']);
+
+let _wasiProbeDone = false;
+let _WasiClass = null;
+
+/**
+ * Lazily probes `node:wasi` without crashing on Node 18 when
+ * `--experimental-wasi-unstable-preview1` is not passed.
+ * @returns {Function|null}
+ */
+function getWasiClass() {
+  if (!_wasiProbeDone) {
+    _wasiProbeDone = true;
+    try {
+      const mod = require('node:wasi');
+      if (mod && typeof mod.WASI === 'function') {
+        _WasiClass = mod.WASI;
+      }
+    } catch {
+      _WasiClass = null;
+    }
+  }
+  return _WasiClass;
+}
+
+/**
+ * Returns true if `node:wasi` Preview 1 is available in the current runtime.
+ * @returns {boolean}
+ */
+function isWasiAvailable() {
+  return getWasiClass() !== null;
+}
+
+function validateWasmMode(mode) {
+  if (mode === undefined || mode === null) {
+    return 'raw';
+  }
+  if (typeof mode !== 'string' || !VALID_WASM_MODES.has(mode)) {
+    throw new TypeError(`Invalid WASM execution mode '${String(mode)}': expected 'raw' or 'wasi-preview1'`);
+  }
+  return mode;
+}
+
+function createWasmCancelledError(execId, reason = 'Cancelled') {
+  const err = new Error(`WASM execution cancelled (${execId}): ${reason}`);
+  err.name = 'AbortError';
+  err.code = 'ABORT_ERR';
+  err.execId = execId;
+  err.reason = reason;
+  return err;
+}
+
+function normalizeWasiStdin(stdin, input, args) {
+  if (stdin !== undefined) {
+    if (Buffer.isBuffer(stdin)) return Buffer.from(stdin);
+    if (stdin instanceof Uint8Array) return Buffer.from(stdin);
+    if (typeof stdin === 'string') return Buffer.from(stdin, 'utf8');
+    return Buffer.from(JSON.stringify(stdin), 'utf8');
+  }
+  if (input !== undefined) {
+    return Buffer.from(JSON.stringify(input), 'utf8');
+  }
+  if (Array.isArray(args) && args.length > 0) {
+    return Buffer.from(JSON.stringify(args), 'utf8');
+  }
+  return Buffer.alloc(0);
+}
+
+function decodeLinearMemoryJson(memory, ret, exportsObj) {
+  const bufLen = memory.buffer.byteLength;
+  const u8 = new Uint8Array(memory.buffer);
+  const dv = new DataView(memory.buffer);
+  let outPtr = 0;
+  let outLen = 0;
+
+  if (typeof ret === 'bigint') {
+    outPtr = Number((ret >> 32n) & 0xffffffffn);
+    outLen = Number(ret & 0xffffffffn);
+    if (outPtr < 0 || outLen < 0 || outPtr + outLen > bufLen) {
+      throw new RangeError('WASM openside_exec returned out-of-bounds memory slice');
+    }
+    if (outLen === 0) return null;
+    const text = Buffer.from(u8.subarray(outPtr, outPtr + outLen)).toString('utf8').trim();
+    if (!text) return null;
+    try { return JSON.parse(text); } catch { return text; }
+  }
+
+  if (typeof ret !== 'number' || !Number.isInteger(ret) || ret < 0 || ret >= bufLen) {
+    throw new RangeError(`WASM openside_exec returned invalid pointer: ${String(ret)}`);
+  }
+  if (ret === 0) return null;
+
+  if (exportsObj && typeof exportsObj.openside_result_len === 'function') {
+    outLen = exportsObj.openside_result_len();
+    if (!Number.isInteger(outLen) || outLen < 0 || ret + outLen > bufLen) {
+      throw new RangeError('WASM openside_result_len returned out-of-bounds length');
+    }
+    if (outLen === 0) return null;
+    const text = Buffer.from(u8.subarray(ret, ret + outLen)).toString('utf8').trim();
+    if (!text) return null;
+    try { return JSON.parse(text); } catch { return text; }
+  }
+
+  // Support [u32_le len][utf8 json] length-prefixed buffer OR null-terminated C-string
+  if (ret + 4 <= bufLen) {
+    const prefixLen = dv.getUint32(ret, true);
+    if (prefixLen > 0 && prefixLen <= MAX_WASM_BINARY_BYTES && ret + 4 + prefixLen <= bufLen) {
+      const candidate = Buffer.from(u8.subarray(ret + 4, ret + 4 + prefixLen)).toString('utf8').trim();
+      if (candidate) {
+        try { return JSON.parse(candidate); } catch {}
+      }
+    }
+  }
+
+  let end = ret;
+  while (end < bufLen && u8[end] !== 0) {
+    end++;
+  }
+  const cstr = Buffer.from(u8.subarray(ret, end)).toString('utf8').trim();
+  if (!cstr) return null;
+  try { return JSON.parse(cstr); } catch { return cstr; }
+}
+
+function executeWasiModule({
+  mod,
+  sandboxedMem,
+  maxPages,
+  stdinBytes,
+  wasiArgs,
+  exportName,
+  inputValue,
+  allowEnvImports,
+  customImports,
+  runWithWatchdog
+}) {
+  const WASI = getWasiClass();
+  if (!WASI) {
+    throw new Error(
+      'WASI Preview 1 requested (mode: "wasi-preview1"), but node:wasi is unavailable in this Node.js runtime. Use Node >= 20 or pass --experimental-wasi-unstable-preview1.'
+    );
+  }
+
+  const normalizedArgs = Array.isArray(wasiArgs) && wasiArgs.length > 0
+    ? wasiArgs.map((a) => String(a))
+    : ['openside-wasi'];
+
+  const wasi = new WASI({
+    version: 'preview1',
+    args: normalizedArgs,
+    env: {},
+    preopens: {},
+    returnOnExit: true
+  });
+
+  const orig = wasi.wasiImport;
+  let activeMem = sandboxedMem;
+  let stdinOffset = 0;
+  const stdoutChunks = [];
+  const stderrChunks = [];
+  let stdoutTotal = 0;
+  let stderrTotal = 0;
+
+  const wrappedWasiImport = {
+    ...orig,
+    fd_read(fd, iovsPtr, iovsLen, nreadPtr) {
+      if (fd === 0) {
+        const dv = new DataView(activeMem.buffer);
+        const u8 = new Uint8Array(activeMem.buffer);
+        let totalRead = 0;
+        for (let i = 0; i < iovsLen; i++) {
+          const ptr = dv.getUint32(iovsPtr + i * 8, true);
+          const len = dv.getUint32(iovsPtr + i * 8 + 4, true);
+          if (ptr + len > u8.byteLength) return 28; // EINVAL
+          const avail = Math.max(0, stdinBytes.length - stdinOffset);
+          const toCopy = Math.min(len, avail);
+          if (toCopy > 0) {
+            u8.set(stdinBytes.subarray(stdinOffset, stdinOffset + toCopy), ptr);
+            stdinOffset += toCopy;
+            totalRead += toCopy;
+          }
+          if (toCopy < len) break;
+        }
+        dv.setUint32(nreadPtr, totalRead, true);
+        return 0;
+      }
+      return orig.fd_read(fd, iovsPtr, iovsLen, nreadPtr);
+    },
+    fd_write(fd, iovsPtr, iovsLen, nwrittenPtr) {
+      if (fd === 1 || fd === 2) {
+        const dv = new DataView(activeMem.buffer);
+        const u8 = new Uint8Array(activeMem.buffer);
+        let totalWritten = 0;
+        for (let i = 0; i < iovsLen; i++) {
+          const ptr = dv.getUint32(iovsPtr + i * 8, true);
+          const len = dv.getUint32(iovsPtr + i * 8 + 4, true);
+          if (ptr + len > u8.byteLength) return 28; // EINVAL
+          if (fd === 1) {
+            if (stdoutTotal + len > DEFAULT_MAX_WASI_OUTPUT_BYTES) {
+              throw new RangeError('WASI stdout exceeded maximum allowed buffer size');
+            }
+            stdoutChunks.push(Buffer.from(u8.subarray(ptr, ptr + len)));
+            stdoutTotal += len;
+          } else {
+            if (stderrTotal + len > DEFAULT_MAX_WASI_OUTPUT_BYTES) {
+              throw new RangeError('WASI stderr exceeded maximum allowed buffer size');
+            }
+            stderrChunks.push(Buffer.from(u8.subarray(ptr, ptr + len)));
+            stderrTotal += len;
+          }
+          totalWritten += len;
+        }
+        dv.setUint32(nwrittenPtr, totalWritten, true);
+        return 0;
+      }
+      return orig.fd_write(fd, iovsPtr, iovsLen, nwrittenPtr);
+    },
+    fd_fdstat_get(fd, bufPtr) {
+      if (fd === 0 || fd === 1 || fd === 2) {
+        const rc = orig.fd_fdstat_get(fd, bufPtr);
+        if (rc === 0) return 0;
+        const dv = new DataView(activeMem.buffer);
+        if (bufPtr + 24 > activeMem.buffer.byteLength) return 28;
+        dv.setUint8(bufPtr, 2); // CHARACTER_DEVICE
+        dv.setUint16(bufPtr + 2, 0, true);
+        dv.setBigUint64(bufPtr + 8, 0xffffffffffffffffn, true);
+        dv.setBigUint64(bufPtr + 16, 0n, true);
+        return 0;
+      }
+      return orig.fd_fdstat_get(fd, bufPtr);
+    }
+  };
+
+  const imports = Object.create(null);
+  if (customImports && typeof customImports === 'object') {
+    for (const ns of Object.keys(customImports)) {
+      if (ns === '__proto__' || ns === 'constructor' || ns === 'prototype') continue;
+      if (ns === 'wasi_snapshot_preview1' || ns === 'wasi_unstable') continue;
+      if (ns === 'env' && !allowEnvImports) continue;
+      imports[ns] = customImports[ns];
+    }
+  }
+  imports.js = { ...(imports.js && typeof imports.js === 'object' ? imports.js : {}), mem: sandboxedMem };
+  imports.wasi_snapshot_preview1 = wrappedWasiImport;
+  imports.wasi_unstable = wrappedWasiImport;
+
+  const instance = new WebAssembly.Instance(mod, imports);
+  if (instance.exports.memory && instance.exports.memory instanceof WebAssembly.Memory) {
+    activeMem = instance.exports.memory;
+    if (activeMem.buffer.byteLength > maxPages * WASM_PAGE_SIZE) {
+      throw new RangeError('Module internal memory exceeds maxPages limit');
+    }
+  }
+
+  const runExec = typeof runWithWatchdog === 'function' ? runWithWatchdog : (fn) => fn();
+  const hasLinearAbi =
+    typeof instance.exports.openside_alloc === 'function' &&
+    typeof instance.exports.openside_exec === 'function';
+
+  const startTime = performance.now();
+
+  if (hasLinearAbi && exportName !== '_start') {
+    if (typeof instance.exports._initialize === 'function') {
+      runExec(() => wasi.initialize(instance));
+    } else if (typeof wasi.finalizeBindings === 'function') {
+      wasi.finalizeBindings(instance);
+    }
+
+    const payload = inputValue !== undefined ? inputValue : null;
+    const inputBytes = Buffer.from(JSON.stringify(payload), 'utf8');
+    const inPtr = runExec(() => instance.exports.openside_alloc(inputBytes.length));
+    if (!Number.isInteger(inPtr) || inPtr < 0 || inPtr + inputBytes.length > activeMem.buffer.byteLength) {
+      throw new RangeError('WASM openside_alloc returned out-of-bounds memory pointer');
+    }
+    new Uint8Array(activeMem.buffer, inPtr, inputBytes.length).set(inputBytes);
+
+    let output;
+    try {
+      const ret = runExec(() => instance.exports.openside_exec(inPtr, inputBytes.length));
+      if (activeMem.buffer.byteLength > maxPages * WASM_PAGE_SIZE) {
+        throw new RangeError('Module memory growth exceeded maxPages limit');
+      }
+      output = decodeLinearMemoryJson(activeMem, ret, instance.exports);
+    } finally {
+      if (typeof instance.exports.openside_free === 'function') {
+        try {
+          instance.exports.openside_free(inPtr, inputBytes.length);
+        } catch {}
+      }
+    }
+
+    const executionTimeMs = performance.now() - startTime;
+    return {
+      output,
+      executionTimeMs,
+      memoryBytes: activeMem.buffer.byteLength,
+      mode: 'wasi-preview1',
+      abi: 'openside-linear-json',
+      stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+      stderr: Buffer.concat(stderrChunks).toString('utf8'),
+      exitCode: 0
+    };
+  }
+
+  if (typeof instance.exports._start !== 'function') {
+    throw new Error("WASI module does not export '_start' or 'openside_alloc'/'openside_exec'");
+  }
+
+  const exitCode = runExec(() => wasi.start(instance));
+  const executionTimeMs = performance.now() - startTime;
+
+  if (activeMem.buffer.byteLength > maxPages * WASM_PAGE_SIZE) {
+    throw new RangeError('Module memory growth exceeded maxPages limit');
+  }
+
+  const stdoutStr = Buffer.concat(stdoutChunks).toString('utf8').trim();
+  const stderrStr = Buffer.concat(stderrChunks).toString('utf8').trim();
+  const normalizedExit = typeof exitCode === 'number' ? exitCode : 0;
+
+  if (normalizedExit !== 0) {
+    throw new Error(`WASI _start exited with non-zero code ${normalizedExit}${stderrStr ? `: ${stderrStr}` : ''}`);
+  }
+
+  let output = null;
+  if (stdoutStr) {
+    try {
+      output = JSON.parse(stdoutStr);
+    } catch {
+      output = stdoutStr;
+    }
+  }
+
+  return {
+    output,
+    executionTimeMs,
+    memoryBytes: activeMem.buffer.byteLength,
+    mode: 'wasi-preview1',
+    abi: 'wasi-stdio-json',
+    stdout: stdoutStr,
+    stderr: stderrStr,
+    exitCode: normalizedExit
+  };
+}
 
 // WASM binary magic header \0asm (0x00, 0x61, 0x73, 0x6d)
 const WASM_MAGIC = Buffer.from([0x00, 0x61, 0x73, 0x6d]);
@@ -287,8 +630,16 @@ const { parentPort, workerData } = require('node:worker_threads');
 const crypto = require('node:crypto');
 
 const WASM_PAGE_SIZE = ${WASM_PAGE_SIZE};
+const MAX_WASM_BINARY_BYTES = ${MAX_WASM_BINARY_BYTES};
+const DEFAULT_MAX_WASI_OUTPUT_BYTES = ${DEFAULT_MAX_WASI_OUTPUT_BYTES};
 const MAX_CACHE = 64;
 const modCache = new Map();
+
+let _wasiProbeDone = false;
+let _WasiClass = null;
+${getWasiClass.toString()}
+${decodeLinearMemoryJson.toString()}
+${executeWasiModule.toString()}
 
 function readVarUint32(bytes, state) {
   let result = 0;
@@ -347,7 +698,7 @@ function inspectMemoryLimits(bytes) {
 }
 
 function executeJob(job) {
-  const { binaryBytes, exportName, args, initialPages, maxPages, allowEnvImports } = job;
+  const { binaryBytes, exportName, args, initialPages, maxPages, allowEnvImports, mode = 'raw' } = job;
   const bytes = binaryBytes instanceof Uint8Array ? binaryBytes : new Uint8Array(binaryBytes);
 
   const limits = inspectMemoryLimits(bytes);
@@ -382,6 +733,24 @@ function executeJob(job) {
     initial: initialPages,
     maximum: maxPages
   });
+
+  if (mode === 'wasi-preview1') {
+    const stdinBytes = job.stdinBytes
+      ? (job.stdinBytes instanceof Uint8Array ? Buffer.from(job.stdinBytes) : Buffer.from(job.stdinBytes))
+      : Buffer.alloc(0);
+    return executeWasiModule({
+      mod,
+      sandboxedMem,
+      maxPages,
+      stdinBytes,
+      wasiArgs: job.wasiArgs,
+      exportName,
+      inputValue: job.inputValue,
+      allowEnvImports,
+      customImports: job.envImports ? { env: job.envImports } : null
+    });
+  }
+
   const imports = Object.create(null);
   const jsNs = Object.create(null);
   jsNs.mem = sandboxedMem;
@@ -412,7 +781,7 @@ function executeJob(job) {
     throw new RangeError('Module memory growth exceeded maxPages limit');
   }
 
-  return { output, executionTimeMs, memoryBytes: activeMem.buffer.byteLength };
+  return { output, executionTimeMs, memoryBytes: activeMem.buffer.byteLength, mode: 'raw' };
 }
 
 if (workerData && workerData.isPoolWorker) {
@@ -430,6 +799,7 @@ if (workerData && workerData.isPoolWorker) {
         parentPort.postMessage({ id: msg.id, success: false, error: err && err.message ? err.message : String(err) });
       } finally {
         msg.binaryBytes = null;
+        msg.stdinBytes = null;
       }
     }
   });
@@ -451,6 +821,7 @@ if (workerData && workerData.isPoolWorker) {
 class WasmWorkerPool {
   constructor(options = {}) {
     const opts = options && typeof options === 'object' ? options : {};
+    this.mode = validateWasmMode(opts.mode);
     this.minWarm = Number.isSafeInteger(opts.minWarm) && opts.minWarm >= 0 ? opts.minWarm : 1;
     this.maxWorkers = Number.isSafeInteger(opts.maxWorkers) && opts.maxWorkers >= 1
       ? opts.maxWorkers
@@ -511,13 +882,21 @@ class WasmWorkerPool {
           this._activeJobs.delete(entry);
           entry.currentJobId = null;
           if (active.timer) clearTimeout(active.timer);
+          if (active.cleanupAbort) active.cleanupAbort();
           if (msg.success) {
-            active.resolve({
+            const payload = {
               shardId: active.shardId,
+              execId: active.execId,
               output: msg.output,
               executionTimeMs: msg.executionTimeMs,
-              memoryBytes: msg.memoryBytes
-            });
+              memoryBytes: msg.memoryBytes,
+              mode: msg.mode || active.mode || 'raw'
+            };
+            if (msg.abi !== undefined) payload.abi = msg.abi;
+            if (msg.stdout !== undefined) payload.stdout = msg.stdout;
+            if (msg.stderr !== undefined) payload.stderr = msg.stderr;
+            if (msg.exitCode !== undefined) payload.exitCode = msg.exitCode;
+            active.resolve(payload);
           } else {
             active.reject(new Error(msg.error || 'WASM worker execution failed'));
           }
@@ -541,7 +920,7 @@ class WasmWorkerPool {
     if (this._closed || !this._workers.has(entry)) return;
     if (this._jobQueue.length > 0) {
       const next = this._jobQueue.shift();
-      this._dispatch(entry, next.job, next.resolve, next.reject, next.timeoutMs);
+      this._dispatch(entry, next.job, next.resolve, next.reject, next.timeoutMs, next.execId, next.cleanupAbort);
       return;
     }
 
@@ -587,6 +966,7 @@ class WasmWorkerPool {
       this._activeJobs.delete(entry);
       entry.currentJobId = null;
       if (active.timer) clearTimeout(active.timer);
+      if (active.cleanupAbort) active.cleanupAbort();
       active.reject(err instanceof Error ? err : new Error(String(err)));
     }
 
@@ -598,7 +978,7 @@ class WasmWorkerPool {
     }
   }
 
-  _dispatch(entry, job, resolve, reject, timeoutMs) {
+  _dispatch(entry, job, resolve, reject, timeoutMs, execId, cleanupAbort) {
     if (entry.idleTimer) {
       clearTimeout(entry.idleTimer);
       entry.idleTimer = null;
@@ -606,38 +986,100 @@ class WasmWorkerPool {
     if (typeof entry.worker.ref === 'function') {
       entry.worker.ref();
     }
+    const effectiveTimeout = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? timeoutMs
+      : this.maxExecutionMs;
     const timer = setTimeout(() => {
-      this._handleWorkerFailure(entry, new Error(`WASM execution timeout: exceeded ${timeoutMs}ms`));
-    }, timeoutMs);
+      this._handleWorkerFailure(entry, new Error(`WASM execution timeout: exceeded ${effectiveTimeout}ms`));
+    }, effectiveTimeout);
     if (typeof timer.unref === 'function') timer.unref();
 
     this._activeJobs.set(entry, {
       jobId: job.id,
       shardId: job.shardId,
+      execId: execId || job.execId || job.shardId || job.id,
+      mode: job.mode || 'raw',
       resolve,
       reject,
-      timer
+      timer,
+      cleanupAbort
     });
     entry.currentJobId = job.id;
     entry.worker.postMessage(job);
   }
 
-  execute(job, timeoutMs) {
+  execute(job, timeoutMs, options = {}) {
     if (this._closed) {
       return Promise.reject(new Error('WasmWorkerPool is closed'));
     }
+    let effectiveMode;
+    try {
+      effectiveMode = validateWasmMode(job && job.mode !== undefined ? job.mode : this.mode);
+    } catch (err) {
+      return Promise.reject(err);
+    }
+    if (effectiveMode === 'wasi-preview1' && !isWasiAvailable()) {
+      return Promise.reject(new Error(
+        'WASI Preview 1 requested (mode: "wasi-preview1"), but node:wasi is unavailable in this Node.js runtime. Use Node >= 20 or pass --experimental-wasi-unstable-preview1.'
+      ));
+    }
+
+    const signal = (options && options.signal) || (job && job.signal) || null;
+    const execId = (job && (job.execId || job.shardId || job.id)) || crypto.randomUUID();
+    if (signal && signal.aborted) {
+      return Promise.reject(createWasmCancelledError(execId, 'Aborted before dispatch'));
+    }
+
+    const workerJob = { ...job, mode: effectiveMode };
+    delete workerJob.signal;
+
     return new Promise((resolve, reject) => {
+      let cleanupAbort = null;
+      if (signal && typeof signal.addEventListener === 'function') {
+        const onAbort = () => {
+          this.cancel(execId, 'Aborted via AbortSignal');
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        cleanupAbort = () => {
+          try { signal.removeEventListener('abort', onAbort); } catch {}
+        };
+      }
+
       const idx = this._idleWorkers.findIndex((w) => w.ready);
       if (idx !== -1) {
         const entry = this._idleWorkers.splice(idx, 1)[0];
-        this._dispatch(entry, job, resolve, reject, timeoutMs);
+        this._dispatch(entry, workerJob, resolve, reject, timeoutMs, execId, cleanupAbort);
         return;
       }
       if (this._workers.size < this.maxWorkers) {
         this._spawnWorker();
       }
-      this._jobQueue.push({ job, resolve, reject, timeoutMs });
+      this._jobQueue.push({ job: workerJob, resolve, reject, timeoutMs, execId, cleanupAbort });
     });
+  }
+
+  cancel(execId, reason = 'Cancelled') {
+    if (!execId) return false;
+    let cancelled = false;
+
+    for (let i = this._jobQueue.length - 1; i >= 0; i--) {
+      const q = this._jobQueue[i];
+      if (q.execId === execId || q.job.shardId === execId || q.job.id === execId) {
+        this._jobQueue.splice(i, 1);
+        if (q.cleanupAbort) q.cleanupAbort();
+        q.reject(createWasmCancelledError(execId, reason));
+        cancelled = true;
+      }
+    }
+
+    for (const [entry, active] of Array.from(this._activeJobs.entries())) {
+      if (active.execId === execId || active.shardId === execId || active.jobId === execId) {
+        this._handleWorkerFailure(entry, createWasmCancelledError(execId, reason));
+        cancelled = true;
+      }
+    }
+
+    return cancelled;
   }
 
   getPoolStats() {
@@ -647,13 +1089,15 @@ class WasmWorkerPool {
       busyWorkers: this._activeJobs.size,
       queuedJobs: this._jobQueue.length,
       minWarm: this.minWarm,
-      maxWorkers: this.maxWorkers
+      maxWorkers: this.maxWorkers,
+      mode: this.mode
     };
   }
 
   async terminateAllWorkers() {
     this._closed = true;
     for (const q of this._jobQueue) {
+      if (q.cleanupAbort) q.cleanupAbort();
       q.reject(new Error('WasmWorkerPool terminated'));
     }
     this._jobQueue = [];
@@ -663,6 +1107,7 @@ class WasmWorkerPool {
       const active = this._activeJobs.get(entry);
       if (active) {
         if (active.timer) clearTimeout(active.timer);
+        if (active.cleanupAbort) active.cleanupAbort();
         active.reject(new Error('WasmWorkerPool terminated'));
       }
       terminations.push(entry.worker.terminate().catch(() => {}));
@@ -683,6 +1128,7 @@ class WasmEngine extends EventEmitter {
   constructor(options = {}) {
     super();
     this.options = options;
+    this.mode = validateWasmMode(options.mode);
     this.maxExecutionMs =
       typeof options.maxExecutionMs === 'number' && Number.isFinite(options.maxExecutionMs) && options.maxExecutionMs > 0
         ? options.maxExecutionMs
@@ -712,6 +1158,7 @@ class WasmEngine extends EventEmitter {
     this.useWorkerPool = options.useWorkerPool !== undefined ? Boolean(options.useWorkerPool) : true;
     this._wasmPool = options.enableWorkerPool === true
       ? new WasmWorkerPool({
+          mode: this.mode,
           minWarm: options.minWarm,
           maxWorkers: options.maxWorkers,
           idleTimeoutMs: options.idleTimeoutMs,
@@ -719,6 +1166,8 @@ class WasmEngine extends EventEmitter {
           prewarm: true
         })
       : null;
+
+    this._activeExecutions = new Map();
 
     // Cryptographically keyed LRU cache for compiled WebAssembly.Module instances
     this._moduleCache = new Map();
@@ -731,6 +1180,7 @@ class WasmEngine extends EventEmitter {
   _getOrCreatePool() {
     if (!this._wasmPool) {
       this._wasmPool = new WasmWorkerPool({
+        mode: this.mode,
         minWarm: this.options.minWarm !== undefined ? this.options.minWarm : 1,
         maxWorkers: this.options.maxWorkers,
         idleTimeoutMs: this.options.idleTimeoutMs,
@@ -745,7 +1195,26 @@ class WasmEngine extends EventEmitter {
     return this._wasmPool ? this._wasmPool.getPoolStats() : null;
   }
 
+  cancel(execId, reason = 'Cancelled') {
+    if (!execId) return false;
+    let cancelled = false;
+    for (const [jobId, entry] of Array.from(this._activeExecutions.entries())) {
+      if (entry.execId === execId || entry.shardId === execId || jobId === execId) {
+        entry.abort(reason);
+        cancelled = true;
+      }
+    }
+    if (this._wasmPool && this._wasmPool.cancel(execId, reason)) {
+      cancelled = true;
+    }
+    return cancelled;
+  }
+
   async terminateAllWorkers() {
+    for (const entry of Array.from(this._activeExecutions.values())) {
+      entry.abort('WasmEngine terminated');
+    }
+    this._activeExecutions.clear();
     if (this._wasmPool) {
       await this._wasmPool.terminateAllWorkers();
       this._wasmPool = null;
@@ -938,30 +1407,86 @@ class WasmEngine extends EventEmitter {
 
   /**
    * Executes an exported WebAssembly function synchronously with timeout and memory tracking.
+   * Supports both `mode: 'raw'` and `mode: 'wasi-preview1'` (standard `_start()` or `openside_alloc`/`openside_exec`).
    * Traps synchronous runaway infinite loops fail-closed using hardened V8 VM watchdog timeouts.
    * @param {Buffer|Uint8Array|WebAssembly.Module} moduleOrBinary
-   * @param {string} exportName
-   * @param {Array<number|bigint>} [args]
+   * @param {string} [exportName]
+   * @param {Array<any>} [args]
    * @param {object} [options]
-   * @returns {{ output: any, executionTimeMs: number, memoryBytes: number }}
+   * @returns {{ output: any, executionTimeMs: number, memoryBytes: number, mode?: string }}
    */
   execute(moduleOrBinary, exportName, args = [], options = {}) {
+    const opts = options && typeof options === 'object' ? options : {};
+    if (opts.signal && opts.signal.aborted) {
+      throw createWasmCancelledError('sync', 'Aborted via AbortSignal');
+    }
+
+    const mode = validateWasmMode(opts.mode !== undefined ? opts.mode : this.mode);
+    const maxMs =
+      typeof opts.maxExecutionMs === 'number' && Number.isFinite(opts.maxExecutionMs) && opts.maxExecutionMs > 0
+        ? opts.maxExecutionMs
+        : this.maxExecutionMs;
+
+    if (mode === 'wasi-preview1') {
+      const effectiveExport = typeof exportName === 'string' && exportName.trim() ? exportName : undefined;
+      const mod =
+        moduleOrBinary instanceof WebAssembly.Module
+          ? moduleOrBinary
+          : this.compileModule(moduleOrBinary);
+      const trackedLimits = MODULE_MEMORY_LIMITS.get(mod);
+      if (trackedLimits) {
+        validateMemoryLimitsAgainstMax(trackedLimits, this.maxPages);
+      }
+
+      const initialPages = Math.min(this.initialPages, this.maxPages);
+      const sandboxedMem = this.createSandboxedMemory(initialPages, this.maxPages);
+      const stdinBytes = normalizeWasiStdin(opts.stdin, opts.input, args);
+
+      const runWithWatchdog = (fn) => {
+        const sandbox = Object.create(null);
+        sandbox.runFn = fn;
+        sandbox.output = undefined;
+        const context = vm.createContext(sandbox, {
+          name: 'openside-wasi-exec',
+          codeGeneration: { strings: false, wasm: false },
+          microtaskMode: 'afterEvaluate'
+        });
+        try {
+          vm.runInContext('output = runFn();', context, { timeout: maxMs, displayErrors: false });
+          return sandbox.output;
+        } catch (err) {
+          if (err.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT' || /timed out/i.test(err.message)) {
+            throw new Error(`WebAssembly execution timeout: exceeded ${maxMs}ms`);
+          }
+          throw err;
+        }
+      };
+
+      return executeWasiModule({
+        mod,
+        sandboxedMem,
+        maxPages: this.maxPages,
+        stdinBytes,
+        wasiArgs: opts.wasiArgs || (Array.isArray(args) && args.every((a) => typeof a === 'string') && args.length > 0 ? ['openside-wasi', ...args] : undefined),
+        exportName: effectiveExport,
+        inputValue: opts.input !== undefined ? opts.input : opts.stdin,
+        allowEnvImports: this.allowEnvImports,
+        customImports: opts.imports,
+        runWithWatchdog
+      });
+    }
+
     if (typeof exportName !== 'string' || !exportName.trim()) {
       throw new TypeError("Invalid exportName: must be a non-empty string");
     }
     const cleanArgs = validateWasmArgs(args);
 
-    const { instance, memory } = this.instantiate(moduleOrBinary, options.imports);
+    const { instance, memory } = this.instantiate(moduleOrBinary, opts.imports);
     const fn = instance.exports[exportName];
 
     if (typeof fn !== 'function') {
       throw new Error(`Export '${exportName}' is not a callable function in WebAssembly module`);
     }
-
-    const maxMs =
-      options && typeof options.maxExecutionMs === 'number' && Number.isFinite(options.maxExecutionMs) && options.maxExecutionMs > 0
-        ? options.maxExecutionMs
-        : this.maxExecutionMs;
 
     const startTime = performance.now();
     let output;
@@ -1004,22 +1529,46 @@ class WasmEngine extends EventEmitter {
 
   /**
    * Executes a WebAssembly compute shard asynchronously in a pre-warmed or isolated worker thread.
-   * Enforces maxPages, safe imports, header/memory section validation, and finite millisecond timeouts.
-   * @param {object} shard { shardId, wasmBinary, exportName, args, timeoutMs, useWorkerPool }
-   * @returns {Promise<{ shardId: string, output: any, executionTimeMs: number, memoryBytes: number }>}
+   * Enforces maxPages, safe imports, header/memory section validation, finite millisecond timeouts,
+   * dual-ABI WASI Preview 1 (`mode: 'wasi-preview1'`), and cancellation (`cancel(execId)` / `AbortSignal`).
+   * @param {object} shard
+   * @param {object} [options]
+   * @returns {Promise<{ shardId: string, execId?: string, output: any, executionTimeMs: number, memoryBytes: number }>}
    */
-  async executeIsolatedWasmAsync(shard) {
+  async executeIsolatedWasmAsync(shard, options = {}) {
     if (!shard || typeof shard !== 'object') {
       throw new TypeError('Invalid shard: must be an object');
     }
-    const { shardId, wasmBinary, exportName = 'main', args = [], timeoutMs } = shard;
+    const opts = options && typeof options === 'object' ? options : {};
+    const mode = validateWasmMode(shard.mode !== undefined ? shard.mode : (opts.mode !== undefined ? opts.mode : this.mode));
+    const {
+      shardId,
+      wasmBinary,
+      exportName = mode === 'wasi-preview1' ? undefined : 'main',
+      args = [],
+      timeoutMs
+    } = shard;
+
     if (!shardId || typeof shardId !== 'string') {
       throw new TypeError('Invalid shard: missing shardId');
     }
-    if (typeof exportName !== 'string' || !exportName.trim()) {
+    if (exportName !== undefined && (typeof exportName !== 'string' || !exportName.trim())) {
       throw new TypeError('Invalid shard: exportName must be a non-empty string');
     }
-    const cleanArgs = validateWasmArgs(args);
+
+    const execId = shard.execId || shardId;
+    const signal = shard.signal || opts.signal || null;
+    if (signal && signal.aborted) {
+      throw createWasmCancelledError(execId, 'Aborted via AbortSignal');
+    }
+
+    if (mode === 'wasi-preview1' && !isWasiAvailable()) {
+      throw new Error(
+        'WASI Preview 1 requested (mode: "wasi-preview1"), but node:wasi is unavailable in this Node.js runtime. Use Node >= 20 or pass --experimental-wasi-unstable-preview1.'
+      );
+    }
+
+    const cleanArgs = mode === 'raw' ? validateWasmArgs(args) : (Array.isArray(args) ? args : []);
 
     if (
       timeoutMs !== undefined &&
@@ -1043,14 +1592,21 @@ class WasmEngine extends EventEmitter {
     const envImports = this.allowEnvImports && shard.imports && typeof shard.imports.env === 'object'
       ? shard.imports.env
       : null;
+    const stdinBytes = mode === 'wasi-preview1' ? normalizeWasiStdin(shard.stdin, shard.input, cleanArgs) : null;
 
+    const jobId = crypto.randomUUID();
     const job = {
       type: 'EXECUTE',
-      id: crypto.randomUUID(),
+      id: jobId,
+      execId,
       shardId,
+      mode,
       binaryBytes: bytes,
       exportName,
       args: cleanArgs,
+      stdinBytes,
+      wasiArgs: shard.wasiArgs,
+      inputValue: shard.input !== undefined ? shard.input : shard.stdin,
       initialPages,
       maxPages: this.maxPages,
       allowEnvImports: this.allowEnvImports,
@@ -1060,12 +1616,13 @@ class WasmEngine extends EventEmitter {
     const usePool = shard.useWorkerPool !== undefined ? Boolean(shard.useWorkerPool) : this.useWorkerPool;
     if (usePool) {
       const pool = this._getOrCreatePool();
-      return pool.execute(job, maxMs);
+      return pool.execute(job, maxMs, { signal });
     }
 
     return new Promise((resolve, reject) => {
       let timer = null;
       let settled = false;
+      let abortListener = null;
 
       const worker = new Worker(WASM_WORKER_SCRIPT, {
         eval: true,
@@ -1081,8 +1638,30 @@ class WasmEngine extends EventEmitter {
 
       const cleanup = () => {
         if (timer) clearTimeout(timer);
+        this._activeExecutions.delete(jobId);
+        if (signal && abortListener) {
+          try { signal.removeEventListener('abort', abortListener); } catch {}
+        }
         settled = true;
       };
+
+      const abort = async (reason = 'Cancelled') => {
+        if (settled) return;
+        cleanup();
+        try {
+          await worker.terminate();
+        } catch {}
+        reject(createWasmCancelledError(execId, reason));
+      };
+
+      this._activeExecutions.set(jobId, { execId, shardId, abort });
+
+      if (signal && typeof signal.addEventListener === 'function') {
+        abortListener = () => {
+          abort('Aborted via AbortSignal');
+        };
+        signal.addEventListener('abort', abortListener, { once: true });
+      }
 
       timer = setTimeout(async () => {
         if (settled) return;
@@ -1106,12 +1685,19 @@ class WasmEngine extends EventEmitter {
           // ignore
         }
         if (msg.success) {
-          resolve({
+          const payload = {
             shardId,
+            execId,
             output: msg.output,
             executionTimeMs: msg.executionTimeMs,
-            memoryBytes: msg.memoryBytes
-          });
+            memoryBytes: msg.memoryBytes,
+            mode: msg.mode || mode
+          };
+          if (msg.abi !== undefined) payload.abi = msg.abi;
+          if (msg.stdout !== undefined) payload.stdout = msg.stdout;
+          if (msg.stderr !== undefined) payload.stderr = msg.stderr;
+          if (msg.exitCode !== undefined) payload.exitCode = msg.exitCode;
+          resolve(payload);
         } else {
           reject(new Error(msg.error));
         }
@@ -1135,6 +1721,7 @@ class WasmEngine extends EventEmitter {
 module.exports = {
   WasmEngine,
   WasmWorkerPool,
+  isWasiAvailable,
   isValidWasmHeader,
   inspectWasmMemoryLimits,
   createMinimalAddWasm,

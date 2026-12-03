@@ -1,6 +1,6 @@
 # Transport Subsystem (Peanuts Package Contract)
 
-Leaf-level component package contract for the decentralized transport primitives: RFC 5389 STUN NAT Traversal (`nat.js`) and RFC 6455 WebSocket framing (`websocket.js`).
+Leaf-level component package contract for the decentralized transport primitives: RFC 5389 STUN NAT Traversal (`nat.js`), RFC 6455 WebSocket framing (`websocket.js`), signed `openside://`/`.osmesh` invitations (`invite.js`), and zero-knowledge `Duplex` relay tunneling (`relay.js`).
 
 ## Component Manifest
 
@@ -8,6 +8,51 @@ Leaf-level component package contract for the decentralized transport primitives
 | :--- | :--- | :--- |
 | `nat.js` | `StunClient`, `NatTraversal`, `UdpHolePuncher`, STUN encoders/decoders | Discovers public IP/port coordinates, classifies NAT behavior, and coordinates UDP hole-punching between firewalled peers using zero external dependencies. |
 | `websocket.js` | `WebSocketConnection`, `WebSocketServer`, `WebSocketClient`, `encodeFrame`, `FrameParser` | Native RFC 6455 WebSocket client/server implementation over `node:net` and `node:crypto` supporting encrypted shard streaming and CONTINUATION frame fragmentation. |
+| `webrtc.js` | `createIceLiteDescription`, `WebRtcDataChannelStream`, `BrowserWasmWorker`, `listenWebRtcBridge` | Reliable DataChannel byte transport, explicit ICE-lite signaling, and an opt-in browser WASM proxy. |
+| `quic.js` | `isQuicAvailable`, `createQuicDuplex`, `openQuicDuplex` | Optional native QUIC bidirectional streams with the existing encrypted mesh handshake. |
+
+## Wave 2 transports
+
+For WebRTC, `createIceLiteDescription` creates SDP for a caller-owned ICE-lite
+endpoint. Give it the bound UDP address and the SHA-256 fingerprint from the
+actual DTLS certificate, and configure the endpoint to use the returned ICE
+credentials. Exchange SDP through a trusted signaling channel.
+
+The stock Node distribution can use a trusted local gateway tab as its WebRTC
+endpoint. Serve `webrtc-browser.mjs` from the gateway's loopback HTTP origin and
+pass that exact origin to `listenWebRtcBridge({ origin, privacyMode, kind })`.
+Create the browser peer connections with `createWebRtcPeer`. Exchange their
+offer and answer SDP out of band after ICE gathering completes, then call
+`forwardDataChannel(channel, bridge.url)` in the gateway tab. Each bridge URL
+is a single-use capability. Share it only with the gateway tab. In `strict`,
+both browser peers need operator-provided TURN URLs and use relay-only ICE.
+`local` rejects WebRTC.
+
+- For a byte transport, use `kind: 'stream'` and attach
+  `await bridge.connected` to the Node mesh with `attachTransportStream` or
+  `connect({ stream })`. Run the normal SCS peer handshake afterward. An
+  embedded runtime with a DataChannel can construct `WebRtcDataChannelStream`
+  directly using its negotiated message-size limit.
+- For a compute worker, use `kind: 'wasm'` and a reliable, ordered channel
+  labeled `openside-wasm-v1`. Call `serveBrowserWasm(channel)` in the remote
+  worker tab, then pass `await bridge.connected` as `browserWasmWorker` when
+  constructing the Node worker with the same preset. After its SCS handshake,
+  call `dispatchRemoteShard(peerId, { shardId, wasmKernel: 'add', args: [2, 3] })`.
+  The worker tab supplies the default `add` kernel and uses a fresh dedicated
+  Worker for each job. Use a directly wrapped `BrowserWasmWorker` with a
+  matching kernel allowlist for deployments with additional locally trusted
+  kernels. The browser receives job IDs, kernel names, and finite numeric
+  arguments. The Node proxy owns the mesh identity and signs returned values.
+  Use quorum or application-level result validation when correctness matters.
+
+For QUIC, create and authenticate a native session using a QUIC-enabled Node
+build with `--experimental-quic`. Check `isQuicAvailable()` before selecting
+the transport. Use `openQuicDuplex(session)` on the initiating side and
+`createQuicDuplex(stream)` on the receiving side. The caller owns the QUIC
+session and TLS configuration. If the feature probe returns false, select an
+existing transport.
+| `invite.js` | `createInviteUri`, `parseInviteUri`, `verifyInviteUri`, `createMeshDescriptor`, `verifyMeshDescriptor`, `renderInviteSvgCard` | Generates and verifies Ed25519-signed `openside://` invite URIs, `.osmesh` JSON descriptors, and XML-escaped SVG invite cards. |
+| `relay.js` | `BlindedRelayServer`, `BlindedRelayClient`, `RelayTunnelStream`, `RelayError`, `verifyRelayReceipt` | Zero-knowledge `Duplex` stream splicing for symmetric-NAT peers with token TTL, max concurrent streams, max frame size, sliding-window byte caps, and Ed25519 settlement receipts. |
 
 ---
 
