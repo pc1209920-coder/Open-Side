@@ -1678,7 +1678,8 @@ describe('Milestone 5 (F28): Encrypted Shard Streaming, PoC Delivery, Anti-Repla
 
     const workerCrypto = new MeshCryptoEngine();
     const overloadedRouter = new GridRouter(workerCrypto.nodeId, {
-      os: createDeterministicOs(() => cpuLoad, () => freeMem, () => totalMem)
+      os: createDeterministicOs(() => cpuLoad, () => freeMem, () => totalMem),
+      enableEventLoopMonitor: false
     });
     const spySandbox = {
       executeIsolatedShard(shard) {

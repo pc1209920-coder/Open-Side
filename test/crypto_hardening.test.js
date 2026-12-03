@@ -334,21 +334,28 @@ describe('Checkpoint Hardening: Async Race, Encrypted Checkpoints, Safe Codec & 
     const manager = new CheckpointManager();
     let activeCalls = 0;
     let maxConcurrent = 0;
-    let calls = 0;
+    let saved = 0;
+    let deadline;
+    const completed = new Promise((resolve, reject) => {
+      manager.on('checkpointSaved', () => { if (++saved === 2) resolve(); });
+      deadline = setTimeout(() => reject(new Error('Two periodic checkpoints did not complete')), 10000);
+    });
 
     manager.startPeriodicCheckpoint('async-shard', async () => {
-      calls += 1;
       activeCalls += 1;
       maxConcurrent = Math.max(maxConcurrent, activeCalls);
       await new Promise((r) => setTimeout(r, 45));
       activeCalls -= 1;
-      return { step: calls };
+      return { step: saved + 1 };
     }, 10);
 
-    await new Promise((r) => setTimeout(r, 150));
-    manager.stopPeriodicCheckpoint('async-shard');
-    assert.ok(calls >= 2);
-    assert.strictEqual(maxConcurrent, 1, 'Async stateProviderFn must never overlap concurrently');
+    try {
+      await completed;
+      assert.strictEqual(maxConcurrent, 1, 'Async stateProviderFn must never overlap concurrently');
+    } finally {
+      clearTimeout(deadline);
+      manager.stopPeriodicCheckpoint('async-shard');
+    }
   });
 
   test('AES-256-GCM encrypted checkpoints, shardId/timestamp binding, and cloned returns', () => {

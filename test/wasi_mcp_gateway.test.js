@@ -307,12 +307,23 @@ function httpRequest(target, method, reqPath, body = null, headers = {}) {
 
 test('WASM - lazy node:wasi probe and mode validation', () => {
   assert.strictEqual(typeof isWasiAvailable(), 'boolean');
-  assert.strictEqual(isWasiAvailable(), true);
+  if (Number(process.versions.node.split('.')[0]) >= 20) {
+    assert.strictEqual(isWasiAvailable(), true);
+  }
   assert.throws(() => new WasmEngine({ mode: 'invalid-mode' }), /Invalid WASM execution mode/i);
   assert.throws(() => new WasmWorkerPool({ mode: 'invalid-mode' }), /Invalid WASM execution mode/i);
+  if (!isWasiAvailable()) {
+    const engine = new WasmEngine({ mode: 'wasi-preview1' });
+    assert.throws(
+      () => engine.execute(createWasiEchoAndProbeWasm(), '_start', [], { mode: 'wasi-preview1' }),
+      /node:wasi is unavailable/i
+    );
+  }
 });
 
-test('WASM WASI Preview 1 - _start() stdin/stdout JSON with isolated preopens={} and env={}', async () => {
+test('WASM WASI Preview 1 - _start() stdin/stdout JSON with isolated preopens={} and env={}', {
+  skip: !isWasiAvailable() && 'node:wasi unavailable on this Node runtime without experimental flag'
+}, async () => {
   const wasiBinary = createWasiEchoAndProbeWasm();
   const engine = new WasmEngine({ mode: 'wasi-preview1' });
 
@@ -358,7 +369,9 @@ test('WASM WASI Preview 1 - _start() stdin/stdout JSON with isolated preopens={}
   }
 });
 
-test('WASM WASI Preview 1 - openside_alloc / openside_exec linear-memory JSON ABI', async () => {
+test('WASM WASI Preview 1 - openside_alloc / openside_exec linear-memory JSON ABI', {
+  skip: !isWasiAvailable() && 'node:wasi unavailable on this Node runtime without experimental flag'
+}, async () => {
   const linearWasm = createOpensideLinearAbiWasm();
   const engine = new WasmEngine({ mode: 'wasi-preview1' });
 
@@ -488,7 +501,7 @@ test('MCP Server - JSON-RPC 2.0 protocol, all 6 tools, and stdio transport', asy
     assert.strictEqual(status.nodeId, mcp.sea.nodeId);
 
     const caps = await callTool('openside_capabilities');
-    assert.strictEqual(caps.wasi, true);
+    assert.strictEqual(caps.wasi, isWasiAvailable());
     assert.strictEqual(caps.mcp, true);
 
     const peers = await callTool('openside_peers', { readyOnly: true });
@@ -657,7 +670,7 @@ test('Gateway - POST /v1/responses (JSON, SSE, 256-entry LRU) and POST /mcp', as
     assert.ok(Array.isArray(mcpBatch.body));
     assert.strictEqual(mcpBatch.body.length, 1);
     const capsJson = JSON.parse(mcpBatch.body[0].result.content[0].text);
-    assert.strictEqual(capsJson.wasi, true);
+    assert.strictEqual(capsJson.wasi, isWasiAvailable());
   } finally {
     await gateway.close();
   }

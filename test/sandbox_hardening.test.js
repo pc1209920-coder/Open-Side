@@ -122,13 +122,14 @@ describe('Hardening: src/sandbox.js AST, VM, WorkerPool & Privacy', () => {
     sandbox.executeIsolatedShard({ shardId: 'sparse-warmup', taskCode: 'return 1;', inputData: [] });
 
     // Sparse array of length 4,999,999 completes quickly via Object.keys rather than O(N) loop
-    const t0 = performance.now();
+    const started = process.cpuUsage();
     const sparseRes = sandbox.executeIsolatedShard({
       shardId: 'sparse-fast',
       taskCode: 'const a = []; a[4999999] = 42; return a;',
       inputData: []
     });
-    assert.ok(performance.now() - t0 < 500);
+    const { user, system } = process.cpuUsage(started);
+    assert.ok(user + system < 500_000, 'Sparse output must take under 500 ms of process CPU time');
     assert.strictEqual(sparseRes.output.length, 5000000);
     assert.strictEqual(sparseRes.output[4999999], 42);
 
